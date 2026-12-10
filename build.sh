@@ -28,6 +28,10 @@ echo "[userland] building libeasyrt rlib"
 rustc "${COMMON[@]}" --crate-type=rlib --crate-name libeasyrt \
   -o "$OUT/libeasyrt.rlib" libeasyrt/src/lib.rs
 
+echo "[userland] building manifest rlib (declarative config)"
+rustc "${COMMON[@]}" --crate-type=rlib --crate-name manifest \
+  -o "$OUT/libmanifest.rlib" manifest/src/lib.rs
+
 echo "[userland] building wayland protocol rlib (no_std, host-testable)"
 rustc "${COMMON[@]}" --crate-type=rlib --crate-name wayland \
   -o "$OUT/libwayland.rlib" wayland/src/lib.rs
@@ -39,6 +43,7 @@ for d in servers/*/; do
   echo "[userland] building $name"
   rustc "${COMMON[@]}" --extern libeasyrt="$OUT/libeasyrt.rlib" \
     --extern wayland="$OUT/libwayland.rlib" \
+    --extern manifest="$OUT/libmanifest.rlib" \
     -C link-arg=-nostdlib \
     -C link-arg=-static \
     -C link-arg=-no-pie \

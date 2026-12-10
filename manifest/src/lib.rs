@@ -1,0 +1,293 @@
+//! Declarative system manifest — the "configuration.nix" of easyos.
+//!
+//! A manifest declares the desired services of the system declaratively: for each
+//! service, its *name*, the *capabilities it needs* (typed), and whether it is
+//! **persistent** (a long-running service that the init keeps alive and does NOT
+//! join — e.g. the compositor/desktop) or a *task* (run to completion, reaped).
+//!
+//! The init (`init_rs`) reads this, resolves dependencies/capabilities, spawns in
+//! an order that honours "needs", grants each service exactly the caps it asked
+//! for, and supervises them. The kernel stays policy-free: it only hands init the
+//! manifest bytes + the capability slots init may distribute. This mirrors how a
+//! NixOS-style declarative config is *evaluated* and then *activated* — but with
+//! our capability model and no dependency on a package store.
+//!
+//! Wire format (all little-endian u64 words, then raw ELF bytes):
+//!   [0] magic  = 0x4541_5359_4d46_5354 ("EASYMFST")
+//!   [1] version = 1
+//!   [2] n_services
+//!   then n_services x service record:
+//!     [name_len][name bytes padded to 8]
+//!     [need_mask]              (bit flags, see CapNeed)
+//!     [flags]                  (bit0 = persist)
+//!     [elf_len][elf bytes padded to 8]
+//!
+//! The parser never allocates: it returns borrowed views over the manifest buffer,
+//! so it runs in init's no_std world and is host-testable.
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+/// Magic identifying a manifest buffer.
+pub const MAGIC: u64 = 0x4541_5359_4d46_5354;
+/// Supported manifest version.
+pub const VERSION: u64 = 1;
+/// Max services a manifest may declare.
+pub const MAX_SERVICES: usize = 16;
+/// Max name length.
+pub const MAX_NAME: usize = 31;
+
+/// Capability kinds a service may declare it needs. Init maps each bit to a real
+/// grant (shared clock page, endpoint, region, notification, device, ...).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CapNeed(pub u32);
+
+impl CapNeed {
+    pub const NONE: u32 = 0;
+    /// A read-only capability to the shared clock page (time).
+    pub const CLOCK: u32 = 1 << 0;
+    /// The framebuffer scanout region (display servers).
+    pub const FRAMEBUFFER: u32 = 1 << 1;
+    /// The input event ring (compositors).
+    pub const INPUT_EVENT: u32 = 1 << 2;
+    /// The display-ready notification (page-flip signal).
+    pub const DISPLAY_NOTIF: u32 = 1 << 3;
+    /// The input-ready notification (IRQ-driven input).
+    pub const INPUT_NOTIF: u32 = 1 << 4;
+    /// A virtio-gpu device MMIO capability.
+    pub const DEVICE_GPU: u32 = 1 << 5;
+    /// A virtio-input device MMIO capability.
+    pub const DEVICE_INPUT: u32 = 1 << 6;
+    pub fn has(self, bit: u32) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+/// One declared service.
+#[derive(Clone, Copy, Debug)]
+pub struct Service<'a> {
+    pub name: &'a [u8],
+    pub need: CapNeed,
+    /// Long-running service: init keeps it alive and never joins it (desktop).
+    pub persist: bool,
+    pub elf: &'a [u8],
+}
+
+/// Flags word bits.
+const FLAG_PERSIST: u64 = 1 << 0;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseError {
+    TooShort,
+    BadMagic,
+    BadVersion,
+    TooManyServices,
+    BadLength,
+}
+
+fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
+    if off + 8 > b.len() {
+        return None;
+    }
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[off..off + 8]);
+    Some(u64::from_le_bytes(a))
+}
+
+fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// Parse a manifest, calling `f` for each service in declaration order. This
+/// keeps the crate allocation-free (works in no_std init). Returns the count.
+pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseError> {
+    if buf.len() < 24 {
+        return Err(ParseError::TooShort);
+    }
+    if rd_u64(buf, 0) != Some(MAGIC) {
+        return Err(ParseError::BadMagic);
+    }
+    if rd_u64(buf, 8) != Some(VERSION) {
+        return Err(ParseError::BadVersion);
+    }
+    let n = rd_u64(buf, 16).ok_or(ParseError::TooShort)? as usize;
+    if n > MAX_SERVICES {
+        return Err(ParseError::TooManyServices);
+    }
+    let mut off = 24usize;
+    for _ in 0..n {
+        let name_len = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
+        off += 8;
+        if name_len > MAX_NAME || off + align8(name_len) > buf.len() {
+            return Err(ParseError::BadLength);
+        }
+        let name = &buf[off..off + name_len];
+        off += align8(name_len);
+
+        let need = rd_u64(buf, off).ok_or(ParseError::TooShort)? as u32;
+        off += 8;
+        let flags = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
+        off += 8;
+
+        let elf_len = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
+        off += 8;
+        if off + align8(elf_len) > buf.len() {
+            return Err(ParseError::BadLength);
+        }
+        let elf = &buf[off..off + elf_len];
+        off += align8(elf_len);
+
+        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf });
+    }
+    Ok(n)
+}
+
+/// Builder for producing a manifest buffer (used by the kernel/host to emit the
+/// image-init manifest, and by tests). Writes into a caller buffer; returns the
+/// used length, or None if it doesn't fit.
+pub struct Builder<'a> {
+    buf: &'a mut [u8],
+    off: usize,
+    count: usize,
+}
+
+impl<'a> Builder<'a> {
+    /// Begin a manifest with a service count slot to be filled.
+    pub fn new(buf: &'a mut [u8], count: usize) -> Option<Self> {
+        if buf.len() < 24 || count > MAX_SERVICES {
+            return None;
+        }
+        let mut b = Builder { buf, off: 24, count: 0 };
+        b.put_header(count)?;
+        Some(b)
+    }
+    fn put_header(&mut self, count: usize) -> Option<()> {
+        self.write_u64(0, MAGIC)?;
+        self.write_u64(8, VERSION)?;
+        self.write_u64(16, count as u64)?;
+        Some(())
+    }
+    fn write_u64(&mut self, off: usize, v: u64) -> Option<()> {
+        if off + 8 > self.buf.len() {
+            return None;
+        }
+        self.buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        Some(())
+    }
+    fn ensure(&self, n: usize) -> Option<()> {
+        if self.off + n <= self.buf.len() { Some(()) } else { None }
+    }
+
+    /// Append a service.
+    pub fn add(&mut self, name: &[u8], need: CapNeed, persist: bool, elf: &[u8]) -> Option<()> {
+        if name.len() > MAX_NAME {
+            return None;
+        }
+        let npad = align8(name.len());
+        let epad = align8(elf.len());
+        self.ensure(8 + npad + 8 + 8 + 8 + epad)?;
+        self.write_u64(self.off, name.len() as u64)?;
+        self.off += 8;
+        self.buf[self.off..self.off + name.len()].copy_from_slice(name);
+        self.off += npad;
+        self.write_u64(self.off, need.0 as u64)?;
+        self.off += 8;
+        self.write_u64(self.off, if persist { FLAG_PERSIST } else { 0 })?;
+        self.off += 8;
+        self.write_u64(self.off, elf.len() as u64)?;
+        self.off += 8;
+        self.buf[self.off..self.off + elf.len()].copy_from_slice(elf);
+        self.off += epad;
+        self.count += 1;
+        Some(())
+    }
+
+    /// Total bytes used.
+    pub fn len(&self) -> usize {
+        self.off
+    }
+    pub fn is_empty(&self) -> bool {
+        self.off == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_buf(n: usize) -> Vec<u8> {
+        vec![0u8; n]
+    }
+
+    #[test]
+    fn build_then_parse_roundtrip() {
+        let mut buf = sample_buf(4096);
+        {
+            let mut b = Builder::new(&mut buf, 3).unwrap();
+            b.add(b"gpu", CapNeed(CapNeed::DEVICE_GPU), true, &[0x7f, b'E', b'L', b'F', 1, 2, 3]).unwrap();
+            b.add(b"compositor", CapNeed(CapNeed::FRAMEBUFFER | CapNeed::DISPLAY_NOTIF | CapNeed::INPUT_EVENT), true, &[9u8; 100]).unwrap();
+            b.add(b"client", CapNeed(CapNeed::NONE), false, &[5u8; 40]).unwrap();
+            assert!(b.len() > 24);
+        }
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let mut persists: Vec<bool> = Vec::new();
+        let mut needs: Vec<u32> = Vec::new();
+        let n = parse(&buf, |s| {
+            names.push(s.name.to_vec());
+            persists.push(s.persist);
+            needs.push(s.need.0);
+        }).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(names, vec![b"gpu".to_vec(), b"compositor".to_vec(), b"client".to_vec()]);
+        assert_eq!(persists, vec![true, true, false]);
+        assert!(CapNeed(needs[0]).has(CapNeed::DEVICE_GPU));
+        assert!(CapNeed(needs[1]).has(CapNeed::FRAMEBUFFER));
+        assert!(!CapNeed(needs[2]).has(CapNeed::CLOCK));
+    }
+
+    #[test]
+    fn elf_bytes_preserved() {
+        let mut buf = sample_buf(1024);
+        let elf = [0xAAu8, 0xBB, 0xCC, 0xDD, 0xEE];
+        {
+            let mut b = Builder::new(&mut buf, 1).unwrap();
+            b.add(b"svc", CapNeed(0), false, &elf).unwrap();
+        }
+        parse(&buf, |s| assert_eq!(s.elf, &elf)).unwrap();
+    }
+
+    #[test]
+    fn bad_magic_rejected() {
+        let mut buf = sample_buf(64);
+        buf[0] = 0;
+        assert_eq!(parse(&buf, |_| {}), Err(ParseError::BadMagic));
+    }
+
+    #[test]
+    fn too_short_rejected() {
+        assert_eq!(parse(&[0u8; 8], |_| {}), Err(ParseError::TooShort));
+    }
+
+    #[test]
+    fn too_many_services_rejected() {
+        let mut buf = sample_buf(64);
+        Builder::new(&mut buf, 0).unwrap(); // header
+        // corrupt count to a huge value
+        buf[16..24].copy_from_slice(&(MAX_SERVICES as u64 + 1).to_le_bytes());
+        assert_eq!(parse(&buf, |_| {}), Err(ParseError::TooManyServices));
+    }
+
+    #[test]
+    fn truncated_elf_rejected() {
+        let mut buf = sample_buf(512);
+        {
+            let mut b = Builder::new(&mut buf, 1).unwrap();
+            b.add(b"x", CapNeed(0), false, &[0u8; 16]).unwrap();
+        }
+        // Declared elf_len=16 but the buffer ends before the elf payload: cut the
+        // buffer right after the elf_len word so the payload is missing.
+        // header(24) + name_len(8) + name pad(8) + need(8) + flags(8) + elf_len(8) = 64
+        let r = parse(&buf[..64], |_| {});
+        assert!(r == Err(ParseError::TooShort) || r == Err(ParseError::BadLength), "got {:?}", r);
+    }
+}
