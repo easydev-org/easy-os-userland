@@ -509,6 +509,19 @@ impl<'fb> Session<'fb> {
     pub fn keyboard_key(&mut self, keycode: u32, pressed: bool) {
         self.last_key = if pressed { keycode } else { 0 };
     }
+    /// Render the current desktop state into the framebuffer (no event). Returns
+    /// the frame hash. Used by the live input loop after a pointer/key event.
+    pub fn render_frame(&mut self) -> u64 {
+        let dummy = Surface::new(0);
+        let _ = self.present(&dummy);
+        fnv1a(self.fb.pixels)
+    }
+
+    /// Current pointer position (fixed-point 24.8).
+    pub fn pointer_pos(&self) -> (i32, i32) {
+        (self.pointer_x, self.pointer_y)
+    }
+
     /// Handle a pointer click at fixed-point (24.8) coords: hit-test topmost popup
     /// then window, focus the window it lands in, and report what was hit.
     /// Returns Some(window-or-popup id) if a window/popup was clicked.
