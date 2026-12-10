@@ -76,6 +76,7 @@ pub mod sys {
     pub const VCPU_RUN: u64 = 107;
     pub const VCPU_EXITINFO: u64 = 108;
     pub const VCPU_CAPMSR: u64 = 109;
+    pub const VCPU_SETESI: u64 = 110;
     pub const TICKS_RUN: u64 = 94;
     pub const MAP_FRAME: u64 = 92;
 
@@ -201,6 +202,7 @@ pub fn vcpu_exitinfo(slot: usize, which: u64) -> u64 {
 pub fn vcpu_capmsr(slot: usize, msr: u32) -> u64 {
     unsafe { sys::raw3(sys::VCPU_CAPMSR, slot as u64, msr as u64, 0) }
 }
+pub fn vcpu_setesi(slot: usize, val: u64) -> bool { (unsafe { sys::raw3(sys::VCPU_SETESI, slot as u64, val, 0) }) == 0 }
 
 /// Slot of the most recently received transferred capability, or -1.
 pub fn last_cap_slot() -> i64 {
