@@ -81,6 +81,8 @@ pub struct Session<'fb> {
     pub frame: u64,
     /// Input state: pointer position (fixed point 24.8) and last button/key.
     pub pointer_x: i32,
+    /// Id of the window that currently has keyboard focus (0 = none). Clicks set it.
+    pub focused: u32,
     pub pointer_y: i32,
     pub last_button: u32,
     pub last_key: u32,
@@ -104,6 +106,7 @@ impl<'fb> Session<'fb> {
             popups: Store::new(),
             frame: 0,
             pointer_x: 0,
+            focused: 0,
             pointer_y: 0,
             last_button: 0,
             last_key: 0,
@@ -550,6 +553,7 @@ impl<'fb> Session<'fb> {
         for i in 0..n {
             if let Some(b) = boxes[i] {
                 if x >= b.frame.x && y >= b.frame.y && x < b.frame.x + b.frame.w && y < b.frame.y + b.frame.h {
+                    self.focused = ids[i].0; // click focuses this window
                     return Some(ids[i].0);
                 }
             }
@@ -596,9 +600,10 @@ impl<'fb> Session<'fb> {
                 Some(b) => b,
                 None => continue,
             };
-            // focus = the most recently committed window (last in tile order here)
+            // focus = the window the user last clicked (else the topmost one)
             let mut wb = wb;
-            wb.focused = i == n - 1;
+            let focus_id = if self.focused != 0 { self.focused } else { mapped[n - 1].0 };
+            wb.focused = mapped[i].0 == focus_id;
             desktop::draw_decorations(&mut self.fb, &wb);
             // blit this window's client buffer if any
             if let Some(sobj) = self.objs.get(surf_id) {
@@ -785,6 +790,50 @@ mod tests {
         assert_eq!(s.last_button, 0x110);
         s.keyboard_key(30, true); // KEY_A
         assert_eq!(s.last_key, 30);
+    }
+
+    #[test]
+    fn click_changes_focus_and_repaint() {
+        // Two windows; clicking the 2nd focuses it, and the rendered frame differs
+        // (focus border colour changes) — i.e. input drives a visible update.
+        let mut px = fbpx(200 * 120);
+        let fb = Framebuffer::new(200, 120, 200, &mut px).unwrap();
+        let mut s = Session::new(fb);
+        let mut buf = [0u8; 256];
+        // helper closures inline: bring up display/registry/compositor/shm/xdg
+        let n = encode(1, proto::display::REQ_GET_REGISTRY, &[Arg::NewId], &[V::NewId(2)], &mut buf).unwrap(); s.handle(&buf[..n]);
+        let c=b"wl_compositor\0";
+        let n=encode(2,proto::registry::REQ_BIND,&[Arg::Uint,Arg::Str,Arg::Uint,Arg::NewId],&[V::Uint(1),V::Str(c),V::Uint(4),V::NewId(3)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let shm=b"wl_shm\0";
+        let n=encode(2,proto::registry::REQ_BIND,&[Arg::Uint,Arg::Str,Arg::Uint,Arg::NewId],&[V::Uint(2),V::Str(shm),V::Uint(1),V::NewId(4)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let wm=b"xdg_wm_base\0";
+        let n=encode(2,proto::registry::REQ_BIND,&[Arg::Uint,Arg::Str,Arg::Uint,Arg::NewId],&[V::Uint(5),V::Str(wm),V::Uint(5),V::NewId(5)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        // two toplevels: surface 6->xdg7->top8(buffer9), surface 20->xdg21->top22(buffer24)
+        let n=encode(3,proto::compositor::REQ_CREATE_SURFACE,&[Arg::NewId],&[V::NewId(6)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(5,proto::xdg_wm_base::REQ_GET_XDG_SURFACE,&[Arg::NewId,Arg::Object],&[V::NewId(7),V::Object(6)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(7,proto::xdg_surface::REQ_GET_TOPLEVEL,&[Arg::NewId],&[V::NewId(8)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(4,proto::shm::REQ_CREATE_POOL,&[Arg::NewId,Arg::Fd,Arg::Int],&[V::NewId(30),V::Fd(0),V::Int(64*64*4)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(30,proto::shm_pool::REQ_CREATE_BUFFER,&[Arg::NewId,Arg::Int,Arg::Int,Arg::Int,Arg::Int,Arg::Int],&[V::NewId(9),V::Int(0),V::Int(64),V::Int(64),V::Int(256),V::Int(1)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(6,proto::surface::REQ_ATTACH,&[Arg::Object,Arg::Int,Arg::Int],&[V::Object(9),V::Int(0),V::Int(0)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(6,proto::surface::REQ_COMMIT,&[],&[],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(3,proto::compositor::REQ_CREATE_SURFACE,&[Arg::NewId],&[V::NewId(20)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(5,proto::xdg_wm_base::REQ_GET_XDG_SURFACE,&[Arg::NewId,Arg::Object],&[V::NewId(21),V::Object(20)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(21,proto::xdg_surface::REQ_GET_TOPLEVEL,&[Arg::NewId],&[V::NewId(22)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(30,proto::shm_pool::REQ_CREATE_BUFFER,&[Arg::NewId,Arg::Int,Arg::Int,Arg::Int,Arg::Int,Arg::Int],&[V::NewId(24),V::Int(0),V::Int(64),V::Int(64),V::Int(256),V::Int(1)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(20,proto::surface::REQ_ATTACH,&[Arg::Object,Arg::Int,Arg::Int],&[V::Object(24),V::Int(0),V::Int(0)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(20,proto::surface::REQ_COMMIT,&[],&[],&mut buf).unwrap(); s.handle(&buf[..n]);
+
+        // initial focus = topmost (window 22). Render.
+        let h0 = s.render_frame();
+        // click the LEFT window (master, window 8) -> focus changes to 22? master is win8
+        let mut boxes = crate::desktop::tile(2, crate::compositor::Rect{x:0,y:0,w:200,h:120});
+        let master = boxes[0].take().unwrap();
+        let hit = s.pointer_click((master.client.x + 5) << 8, (master.client.y + 5) << 8);
+        assert_eq!(hit, Some(8), "click hit master window 8");
+        assert_eq!(s.focused, 8, "click focused window 8");
+        let h1 = s.render_frame();
+        // Focusing a different window changes the rendered pixels (border colour).
+        assert_ne!(h0, h1, "focus change must repaint differently");
     }
 
     #[test]
