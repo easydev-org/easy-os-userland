@@ -531,6 +531,22 @@ pub const CAP_ENDPOINT: u64 = 0;
 pub const CAP_SHAREDPAGE: u64 = 1;
 pub const CAP_REGION: u64 = 3;
 pub const CAP_NOTIFICATION: u64 = 4;
+pub const CAP_DEVICE: u64 = 5;
+
+/// Find this task's first capability of a given kind (any object id). Services use
+/// this to discover the caps init granted them without hard-coding slot numbers.
+pub fn find_cap_kind(tag: u64) -> Option<usize> {
+    let r = unsafe { sys::raw3(sys::CAP_FIND, tag, u64::MAX, 0) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+/// Convenience: first Device cap (MMIO window) held by this task.
+pub fn find_device() -> Option<usize> { find_cap_kind(CAP_DEVICE) }
+/// Convenience: first Notification cap.
+pub fn find_notification() -> Option<usize> { find_cap_kind(CAP_NOTIFICATION) }
+/// Convenience: first SharedRegion cap.
+pub fn find_region() -> Option<usize> { find_cap_kind(CAP_REGION) }
+/// Convenience: first SharedPage cap.
+pub fn find_shared_page() -> Option<usize> { find_cap_kind(CAP_SHAREDPAGE) }
 
 /// Rights bits (mirror of the kernel's Rights mask).
 pub const CAP_READ: u8 = 1 << 0;
