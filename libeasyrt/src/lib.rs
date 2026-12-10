@@ -77,6 +77,9 @@ pub mod sys {
     pub const VCPU_EXITINFO: u64 = 108;
     pub const VCPU_CAPMSR: u64 = 109;
     pub const VCPU_SETESI: u64 = 110;
+    pub const VCPU_GETGPR: u64 = 111;
+    pub const VCPU_SETGPR: u64 = 112;
+    pub const MSR: u64 = 113;
     pub const TICKS_RUN: u64 = 94;
     pub const MAP_FRAME: u64 = 92;
 
@@ -203,6 +206,23 @@ pub fn vcpu_capmsr(slot: usize, msr: u32) -> u64 {
     unsafe { sys::raw3(sys::VCPU_CAPMSR, slot as u64, msr as u64, 0) }
 }
 pub fn vcpu_setesi(slot: usize, val: u64) -> bool { (unsafe { sys::raw3(sys::VCPU_SETESI, slot as u64, val, 0) }) == 0 }
+/// Read a guest GPR (idx: Intel order rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8..r15)
+/// captured at the last VM-exit. Pure mechanism.
+pub fn vcpu_getgpr(slot: usize, idx: u64) -> u64 {
+    unsafe { sys::raw3(sys::VCPU_GETGPR, slot as u64, idx, 0) }
+}
+/// Set a guest GPR (loaded at the next VM-entry).
+pub fn vcpu_setgpr(slot: usize, idx: u64, val: u64) {
+    unsafe { sys::raw3(sys::VCPU_SETGPR, slot as u64, idx, val) };
+}
+/// Generic host MSR read (mechanism, ring-0 in kernel).
+pub fn msr_read(msr: u32) -> u64 {
+    unsafe { sys::raw3(sys::MSR, 0, msr as u64, 0) }
+}
+/// Generic host MSR write (mechanism).
+pub fn msr_write(msr: u32, val: u64) {
+    unsafe { sys::raw3(sys::MSR, 1, msr as u64, val) };
+}
 
 /// Slot of the most recently received transferred capability, or -1.
 pub fn last_cap_slot() -> i64 {
