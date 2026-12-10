@@ -80,6 +80,7 @@ pub mod sys {
     pub const VCPU_GETGPR: u64 = 111;
     pub const VCPU_SETGPR: u64 = 112;
     pub const MSR: u64 = 113;
+    pub const VCPU_TRAPIO: u64 = 114;
     pub const TICKS_RUN: u64 = 94;
     pub const MAP_FRAME: u64 = 92;
 
@@ -222,6 +223,10 @@ pub fn msr_read(msr: u32) -> u64 {
 /// Generic host MSR write (mechanism).
 pub fn msr_write(msr: u32, val: u64) {
     unsafe { sys::raw3(sys::MSR, 1, msr as u64, val) };
+}
+/// Trap (or pass) an I/O port in the VMCS I/O bitmap (mechanism).
+pub fn vcpu_trapio(slot: usize, port: u16, trap: bool) {
+    unsafe { sys::raw3(sys::VCPU_TRAPIO, slot as u64, port as u64, trap as u64) };
 }
 
 /// Slot of the most recently received transferred capability, or -1.
