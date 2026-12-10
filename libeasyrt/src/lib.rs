@@ -329,6 +329,31 @@ pub fn region_map(cap_slot: usize) -> Option<usize> {
     }
 }
 
+/// Mint a Device capability for virtio-mmio slot `slot` into this task; returns
+/// the cap slot, or None.
+pub fn platform_device(slot: u64) -> Option<usize> {
+    let s = unsafe { sys::raw3(sys::PLATFORM_DEVICE, slot, 0, 0) };
+    if s == u64::MAX { None } else { Some(s as usize) }
+}
+
+/// Map a Device capability's MMIO window into this task; returns the base VA.
+pub fn device_map(cap_slot: usize) -> Option<usize> {
+    let va = unsafe { sys::raw3(sys::DEVICE_MAP, cap_slot as u64, 0, 0) };
+    if va == u64::MAX || va == 0 { None } else { Some(va as usize) }
+}
+
+/// Physical base of a SharedPage/Region capability `cap_slot` (for DMA); returns
+/// 0 on failure.
+pub fn shared_phys(cap_slot: usize) -> u64 {
+    unsafe { sys::raw3(sys::SHARED_PHYS, cap_slot as u64, 0, 0) }
+}
+
+/// Physical base of a SharedRegion capability `cap_slot` (for DMA); returns 0 on
+/// failure.
+pub fn region_phys(cap_slot: usize) -> u64 {
+    unsafe { sys::raw3(sys::REGION_PHYS, cap_slot as u64, 0, 0) }
+}
+
 /// A shared page mapped into this task. Constructing one requires a cap slot that
 /// A bounded variable-length byte buffer carried inside an RPC message — the
 /// safe analogue of Genode's Rpc_in_buffer/Rpc_out_buffer. Up to BUFFER_MAX
