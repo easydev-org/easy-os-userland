@@ -37,7 +37,6 @@ pub mod sys {
     pub const SLEEP: u64 = 53;
     pub const SENDV: u64 = 55;
     pub const RECVV: u64 = 56;
-    pub const RECVV_NB: u64 = 103;
     pub const PING: u64 = 57;
     pub const CALL: u64 = 58;
     pub const CALLV: u64 = 59;
@@ -70,6 +69,13 @@ pub mod sys {
     pub const VSPACE_MAP: u64 = 100;
     pub const VSPACE_UNMAP: u64 = 101;
     pub const UNTYPED_SPLIT: u64 = 102;
+    pub const RECVV_NB: u64 = 103;
+    pub const VCPU_CREATE: u64 = 104;
+    pub const VCPU_VMWRITE: u64 = 105;
+    pub const VCPU_VMREAD: u64 = 106;
+    pub const VCPU_RUN: u64 = 107;
+    pub const VCPU_EXITINFO: u64 = 108;
+    pub const VCPU_CAPMSR: u64 = 109;
     pub const TICKS_RUN: u64 = 94;
     pub const MAP_FRAME: u64 = 92;
 
@@ -173,6 +179,27 @@ pub fn recvv(ep: u64, out: &mut [u64]) -> usize {
 /// waiting. Never blocks — lets a server multiplex several endpoints in one loop.
 pub fn recvv_nb(ep: u64, out: &mut [u64]) -> usize {
     (unsafe { sys::raw3(sys::RECVV_NB, ep, out.as_mut_ptr() as u64, out.len() as u64) }) as usize
+}
+
+// ---- Virtualization mechanism (drives ring-0 VT-x; all guest policy is ours) ----
+pub fn vcpu_create() -> Option<usize> {
+    let s = unsafe { sys::raw3(sys::VCPU_CREATE, 0, 0, 0) };
+    if s == u64::MAX { None } else { Some(s as usize) }
+}
+pub fn vcpu_vmwrite(slot: usize, field: u32, value: u64) -> bool {
+    (unsafe { sys::raw3(sys::VCPU_VMWRITE, slot as u64, field as u64, value) }) == 0
+}
+pub fn vcpu_vmread(slot: usize, field: u32) -> u64 {
+    unsafe { sys::raw3(sys::VCPU_VMREAD, slot as u64, field as u64, 0) }
+}
+pub fn vcpu_run(slot: usize) -> u64 {
+    unsafe { sys::raw3(sys::VCPU_RUN, slot as u64, 0, 0) }
+}
+pub fn vcpu_exitinfo(slot: usize, which: u64) -> u64 {
+    unsafe { sys::raw3(sys::VCPU_EXITINFO, slot as u64, which, 0) }
+}
+pub fn vcpu_capmsr(slot: usize, msr: u32) -> u64 {
+    unsafe { sys::raw3(sys::VCPU_CAPMSR, slot as u64, msr as u64, 0) }
 }
 
 /// Slot of the most recently received transferred capability, or -1.
