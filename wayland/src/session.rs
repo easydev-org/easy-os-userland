@@ -30,6 +30,11 @@ pub struct Session<'fb> {
     pub buffers: Store<Buffer, 32>,
     pub surfaces: Store<Surface, 16>,
     pub frame: u64,
+    /// Input state: pointer position (fixed point 24.8) and last button/key.
+    pub pointer_x: i32,
+    pub pointer_y: i32,
+    pub last_button: u32,
+    pub last_key: u32,
     /// Bytes of the last attached buffer's backing store. On easyos this would be
     /// the mapped shm region; for the pure session we keep a zero-filled model.
     zero_store: [u8; 4096],
@@ -44,6 +49,10 @@ impl<'fb> Session<'fb> {
             buffers: Store::new(),
             surfaces: Store::new(),
             frame: 0,
+            pointer_x: 0,
+            pointer_y: 0,
+            last_button: 0,
+            last_key: 0,
             zero_store: [0; 4096],
         };
         // object 1 is always wl_display
@@ -68,6 +77,7 @@ impl<'fb> Session<'fb> {
             Interface::Registry => self.on_registry(&req),
             Interface::Compositor => self.on_compositor(&req),
             Interface::Shm => self.on_shm(&req),
+            Interface::Seat => self.on_seat(&req),
             Interface::ShmPool => self.on_shm_pool(obj_id, &req),
             Interface::Surface => self.on_surface(obj_id, &req),
             _ => None,
@@ -125,11 +135,30 @@ impl<'fb> Session<'fb> {
             Interface::Compositor
         } else if str_eq(iface_name, b"wl_shm") {
             Interface::Shm
+        } else if str_eq(iface_name, b"wl_seat") {
+            Interface::Seat
+        } else if str_eq(iface_name, b"wl_output") {
+            Interface::Output
         } else {
             Interface::Unknown
         };
         let ver = Self::num(req, 2).unwrap_or(1) as u32;
         self.objs.insert(Object { id: new_id, iface, version: ver, user: 0, alive: true });
+        None
+    }
+
+    fn on_seat(&mut self, req: &crate::objects::Request) -> Option<OutEvent> {
+        match req.header.opcode {
+            proto::seat::REQ_GET_POINTER => {
+                let id = Self::new_id(req, 0)?;
+                self.objs.insert(Object { id, iface: Interface::Pointer, version: 1, user: 0, alive: true });
+            }
+            proto::seat::REQ_GET_KEYBOARD => {
+                let id = Self::new_id(req, 0)?;
+                self.objs.insert(Object { id, iface: Interface::Keyboard, version: 1, user: 0, alive: true });
+            }
+            _ => {}
+        }
         None
     }
 
@@ -218,6 +247,43 @@ impl<'fb> Session<'fb> {
         }
     }
 
+    /// Inject a pointer motion (surface-local fixed-point coords). A real
+    /// compositor calls this from an input-server event and forwards it to each
+    /// bound wl_pointer. Here it updates state and returns the surface under it.
+    pub fn pointer_motion(&mut self, x_fixed: i32, y_fixed: i32) {
+        self.pointer_x = x_fixed;
+        self.pointer_y = y_fixed;
+    }
+
+    /// Inject a button event (wayland button code + pressed/released state).
+    pub fn pointer_button(&mut self, button: u32, pressed: bool) {
+        self.last_button = if pressed { button } else { 0 };
+    }
+
+    /// Inject a keyboard key event.
+    pub fn keyboard_key(&mut self, keycode: u32, pressed: bool) {
+        self.last_key = if pressed { keycode } else { 0 };
+    }
+
+    /// Whether a wl_pointer object has been created (a client subscribed to input).
+    pub fn has_pointer(&self) -> bool {
+        self.objs_has_iface(Interface::Pointer)
+    }
+    /// Whether a wl_keyboard object has been created.
+    pub fn has_keyboard(&self) -> bool {
+        self.objs_has_iface(Interface::Keyboard)
+    }
+    fn objs_has_iface(&self, want: Interface) -> bool {
+        for id in 1..0x10000u32 {
+            if let Some(o) = self.objs.get(id) {
+                if o.iface == want {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn present(&mut self, s: &Surface) -> OutEvent {
         if let Some(buf_id) = s.buffer {
             if let Some(obj) = self.objs.get(buf_id) {
@@ -253,6 +319,7 @@ fn fnv1a(px: &[u32]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto;
     use crate::wire::{encode, Arg, Value as V};
 
     fn fbpx(n: usize) -> Vec<u32> { vec![0u32; n] }
@@ -322,6 +389,42 @@ mod tests {
             _ => panic!("expected Frame, got {:?}", ev),
         }
         assert_eq!(s.frame, 1);
+    }
+
+    #[test]
+    fn seat_pointer_and_input_injection() {
+        let mut px = fbpx(16);
+        let fb = Framebuffer::new(4, 4, 4, &mut px).unwrap();
+        let mut s = Session::new(fb);
+        let mut buf = [0u8; 128];
+
+        // bind wl_seat (name=3), then get_pointer + get_keyboard
+        let n = encode(1, proto::display::REQ_GET_REGISTRY, &[Arg::NewId], &[V::NewId(2)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let seat = b"wl_seat\0";
+        let n = encode(2, proto::registry::REQ_BIND, &[Arg::Uint, Arg::Str, Arg::Uint, Arg::NewId],
+            &[V::Uint(3), V::Str(seat), V::Uint(7), V::NewId(5)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        assert_eq!(s.objs.get(5).unwrap().iface, Interface::Seat);
+
+        // wl_seat.get_pointer(new_id=6)
+        let n = encode(5, proto::seat::REQ_GET_POINTER, &[Arg::NewId], &[V::NewId(6)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        assert!(s.has_pointer());
+
+        // wl_seat.get_keyboard(new_id=7)
+        let n = encode(5, proto::seat::REQ_GET_KEYBOARD, &[Arg::NewId], &[V::NewId(7)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        assert!(s.has_keyboard());
+
+        // inject input and observe state
+        s.pointer_motion(100 << 8, 50 << 8); // fixed-point 100.0, 50.0
+        assert_eq!(s.pointer_x >> 8, 100);
+        assert_eq!(s.pointer_y >> 8, 50);
+        s.pointer_button(0x110, true); // BTN_LEFT
+        assert_eq!(s.last_button, 0x110);
+        s.keyboard_key(30, true); // KEY_A
+        assert_eq!(s.last_key, 30);
     }
 
     #[test]

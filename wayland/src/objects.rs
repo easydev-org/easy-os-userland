@@ -21,6 +21,10 @@ pub enum Interface {
     ShmPool,
     Buffer,
     Surface,
+    Seat,
+    Pointer,
+    Keyboard,
+    Output,
     /// A client-side object we don't yet model (e.g. xdg_*); requests to it are
     /// ignored rather than fatal so a newer client can still connect.
     Unknown,
@@ -114,6 +118,8 @@ pub fn request_schema(iface: Interface, opcode: u16) -> Option<&'static [Arg]> {
         (Interface::Shm, shm::REQ_CREATE_POOL) => shm::CREATE_POOL_ARGS,
         (Interface::ShmPool, shm_pool::REQ_CREATE_BUFFER) => shm_pool::CREATE_BUFFER_ARGS,
         (Interface::ShmPool, shm_pool::REQ_RESIZE) => shm_pool::RESIZE_ARGS,
+        (Interface::Seat, crate::proto::seat::REQ_GET_POINTER) => crate::proto::seat::GET_POINTER_ARGS,
+        (Interface::Seat, crate::proto::seat::REQ_GET_KEYBOARD) => crate::proto::seat::GET_KEYBOARD_ARGS,
         (Interface::Surface, surface::REQ_ATTACH) => surface::ATTACH_ARGS,
         (Interface::Surface, surface::REQ_DAMAGE) => surface::DAMAGE_ARGS,
         (Interface::Surface, surface::REQ_FRAME) => surface::FRAME_ARGS,

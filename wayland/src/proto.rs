@@ -100,9 +100,67 @@ pub mod surface {
     pub const FRAME_ARGS: &[Arg] = &[Arg::NewId];
 }
 
+// ---------- wl_seat ----------
+pub mod seat {
+    use super::Arg;
+    pub const REQ_GET_POINTER: u16 = 0;
+    pub const REQ_GET_KEYBOARD: u16 = 1;
+    // events
+    pub const EVT_CAPABILITIES: u16 = 0;
+    pub const EVT_NAME: u16 = 1;
+    pub const GET_POINTER_ARGS: &[Arg] = &[Arg::NewId];
+    pub const GET_KEYBOARD_ARGS: &[Arg] = &[Arg::NewId];
+    pub const EVT_CAPABILITIES_ARGS: &[Arg] = &[Arg::Uint];
+    // wl_seat.capability enum
+    pub const CAP_POINTER: u32 = 1;
+    pub const CAP_KEYBOARD: u32 = 2;
+}
+
+// ---------- wl_pointer ----------
+pub mod pointer {
+    use super::Arg;
+    // events (server -> client)
+    pub const EVT_ENTER: u16 = 0;
+    pub const EVT_LEAVE: u16 = 1;
+    pub const EVT_MOTION: u16 = 2;
+    pub const EVT_BUTTON: u16 = 3;
+    pub const EVT_AXIS: u16 = 4;
+    pub const EVT_ENTER_ARGS: &[Arg] = &[Arg::Uint, Arg::Object, Arg::Fixed, Arg::Fixed];
+    pub const EVT_MOTION_ARGS: &[Arg] = &[Arg::Uint, Arg::Fixed, Arg::Fixed];
+    pub const EVT_BUTTON_ARGS: &[Arg] = &[Arg::Uint, Arg::Uint, Arg::Uint, Arg::Uint];
+    // button state
+    pub const BTN_PRESSED: u32 = 1;
+    pub const BTN_RELEASED: u32 = 0;
+}
+
+// ---------- wl_keyboard ----------
+pub mod keyboard {
+    use super::Arg;
+    pub const EVT_KEYMAP: u16 = 0;
+    pub const EVT_ENTER: u16 = 1;
+    pub const EVT_LEAVE: u16 = 2;
+    pub const EVT_KEY: u16 = 3;
+    pub const EVT_KEY_ARGS: &[Arg] = &[Arg::Uint, Arg::Uint, Arg::Uint, Arg::Uint];
+    pub const KEY_PRESSED: u32 = 1;
+    pub const KEY_RELEASED: u32 = 0;
+}
+
+// ---------- wl_output ----------
+pub mod output {
+    use super::Arg;
+    pub const EVT_GEOMETRY: u16 = 0;
+    pub const EVT_MODE: u16 = 1;
+    pub const EVT_SCALE: u16 = 3;
+    pub const EVT_GEOMETRY_ARGS: &[Arg] =
+        &[Arg::Int, Arg::Int, Arg::Int, Arg::Int, Arg::Int, Arg::Str, Arg::Str, Arg::Int];
+    pub const EVT_MODE_ARGS: &[Arg] = &[Arg::Uint, Arg::Int, Arg::Int, Arg::Int];
+}
+
 /// The global interface names a compositor advertises, with their version.
 pub const GLOBALS: &[(&str, u32, u32)] = &[
     // (interface, version, name-id we assign)
     ("wl_compositor", 4, 1),
     ("wl_shm", 1, 2),
+    ("wl_seat", 7, 3),
+    ("wl_output", 4, 4),
 ];
