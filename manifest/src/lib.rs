@@ -58,6 +58,9 @@ impl CapNeed {
     pub const DEVICE_GPU: u32 = 1 << 5;
     /// A virtio-input device MMIO capability.
     pub const DEVICE_INPUT: u32 = 1 << 6;
+    /// init CREATES a fresh SharedPage and grants it (queue/event/config page).
+    /// The per-service order of these bits fixes the (kind,nth) the service sees.
+    pub const PAGE: u32 = 1 << 7;
     pub fn has(self, bit: u32) -> bool {
         self.0 & bit != 0
     }
