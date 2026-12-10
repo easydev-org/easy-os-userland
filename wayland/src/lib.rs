@@ -19,5 +19,6 @@ pub mod objects;
 pub mod proto;
 pub mod compositor;
 pub mod session;
+pub mod client;
 
 pub use wire::{Arg, Header, Value, Stream};
