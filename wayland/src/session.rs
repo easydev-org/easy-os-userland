@@ -788,6 +788,37 @@ mod tests {
     }
 
     #[test]
+    fn click_then_render_marks_frame() {
+        // Full closure minus the device: a click event drives the session and a
+        // re-render produces a new frame hash (what the live loop does).
+        let mut px = fbpx(128 * 128);
+        let fb = Framebuffer::new(128, 128, 128, &mut px).unwrap();
+        let mut s = Session::new(fb);
+        let mut buf = [0u8; 256];
+        let n = encode(1, proto::display::REQ_GET_REGISTRY, &[Arg::NewId], &[V::NewId(2)], &mut buf).unwrap(); s.handle(&buf[..n]);
+        let c=b"wl_compositor\0";
+        let n=encode(2,proto::registry::REQ_BIND,&[Arg::Uint,Arg::Str,Arg::Uint,Arg::NewId],&[V::Uint(1),V::Str(c),V::Uint(4),V::NewId(3)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let shm=b"wl_shm\0";
+        let n=encode(2,proto::registry::REQ_BIND,&[Arg::Uint,Arg::Str,Arg::Uint,Arg::NewId],&[V::Uint(2),V::Str(shm),V::Uint(1),V::NewId(4)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let wm=b"xdg_wm_base\0";
+        let n=encode(2,proto::registry::REQ_BIND,&[Arg::Uint,Arg::Str,Arg::Uint,Arg::NewId],&[V::Uint(5),V::Str(wm),V::Uint(5),V::NewId(5)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(3,proto::compositor::REQ_CREATE_SURFACE,&[Arg::NewId],&[V::NewId(6)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(5,proto::xdg_wm_base::REQ_GET_XDG_SURFACE,&[Arg::NewId,Arg::Object],&[V::NewId(7),V::Object(6)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(7,proto::xdg_surface::REQ_GET_TOPLEVEL,&[Arg::NewId],&[V::NewId(8)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(4,proto::shm::REQ_CREATE_POOL,&[Arg::NewId,Arg::Fd,Arg::Int],&[V::NewId(10),V::Fd(0),V::Int(64*64*4)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(10,proto::shm_pool::REQ_CREATE_BUFFER,&[Arg::NewId,Arg::Int,Arg::Int,Arg::Int,Arg::Int,Arg::Int],&[V::NewId(9),V::Int(0),V::Int(64),V::Int(64),V::Int(256),V::Int(1)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(6,proto::surface::REQ_ATTACH,&[Arg::Object,Arg::Int,Arg::Int],&[V::Object(9),V::Int(0),V::Int(0)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(6,proto::surface::REQ_COMMIT,&[],&[],&mut buf).unwrap(); s.handle(&buf[..n]);
+
+        // simulate the live loop: pointer motion -> click -> render_frame
+        s.pointer_motion(40 << 8, 40 << 8);
+        let hit = s.pointer_click(40 << 8, 40 << 8);
+        assert_eq!(hit, Some(8));
+        let h = s.render_frame();
+        assert_ne!(h, 0);
+    }
+
+    #[test]
     fn popup_and_pointer_hittest() {
         let mut px = fbpx(128 * 128);
         let fb = Framebuffer::new(128, 128, 128, &mut px).unwrap();
