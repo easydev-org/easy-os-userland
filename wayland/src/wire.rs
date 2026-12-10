@@ -134,6 +134,8 @@ fn put_value(b: &mut [u8], off: usize, a: Arg, v: &Value) -> usize {
         (Arg::Int, Value::Int(x)) | (Arg::Fixed, Value::Fixed(x)) => {
             put_u32(b, off, *x as u32); off + 4
         }
+        (Arg::Int, Value::Uint(x)) => { put_u32(b, off, *x); off + 4 }
+        (Arg::Uint, Value::Int(x)) => { put_u32(b, off, *x as u32); off + 4 }
         (Arg::Uint, Value::Uint(x))
         | (Arg::Object, Value::Object(x))
         | (Arg::NewId, Value::NewId(x))

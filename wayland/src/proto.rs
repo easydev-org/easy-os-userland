@@ -156,6 +156,76 @@ pub mod output {
     pub const EVT_MODE_ARGS: &[Arg] = &[Arg::Uint, Arg::Int, Arg::Int, Arg::Int];
 }
 
+// ---------- xdg_wm_base ----------
+pub mod xdg_wm_base {
+    use super::Arg;
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_CREATE_POSITIONER: u16 = 1;
+    pub const REQ_GET_XDG_SURFACE: u16 = 2;
+    pub const REQ_PONG: u16 = 3;
+    // event
+    pub const EVT_PING: u16 = 0;
+    pub const GET_XDG_SURFACE_ARGS: &[Arg] = &[Arg::NewId, Arg::Object];
+    pub const PONG_ARGS: &[Arg] = &[Arg::Uint];
+    pub const EVT_PING_ARGS: &[Arg] = &[Arg::Uint];
+    // error enum (representative)
+    pub const ERR_ROLE: u32 = 2;
+}
+
+// ---------- xdg_positioner ----------
+pub mod xdg_positioner {
+    use super::Arg;
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_SET_SIZE: u16 = 1;
+    pub const REQ_SET_ANCHOR_RECT: u16 = 2;
+    pub const REQ_SET_ANCHOR: u16 = 3;
+    pub const REQ_SET_GRAVITY: u16 = 4;
+    pub const SET_SIZE_ARGS: &[Arg] = &[Arg::Int, Arg::Int];
+    pub const SET_ANCHOR_RECT_ARGS: &[Arg] = &[Arg::Int, Arg::Int, Arg::Int, Arg::Int];
+    pub const U32_ARGS: &[Arg] = &[Arg::Uint];
+}
+
+// ---------- xdg_surface ----------
+pub mod xdg_surface {
+    use super::Arg;
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_GET_TOPLEVEL: u16 = 1;
+    pub const REQ_GET_POPUP: u16 = 2;
+    pub const REQ_SET_WINDOW_GEOMETRY: u16 = 3;
+    pub const REQ_ACK_CONFIGURE: u16 = 4;
+    // events
+    pub const EVT_CONFIGURE: u16 = 0;
+    pub const EVT_CLOSE: u16 = 1;
+    pub const GET_TOPLEVEL_ARGS: &[Arg] = &[Arg::NewId];
+    pub const SET_WINDOW_GEOMETRY_ARGS: &[Arg] = &[Arg::Int, Arg::Int, Arg::Int, Arg::Int];
+    pub const ACK_CONFIGURE_ARGS: &[Arg] = &[Arg::Uint];
+    pub const EVT_CONFIGURE_ARGS: &[Arg] = &[Arg::Uint];
+}
+
+// ---------- xdg_toplevel ----------
+pub mod xdg_toplevel {
+    use super::Arg;
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_SET_PARENT: u16 = 1;
+    pub const REQ_SET_TITLE: u16 = 2;
+    pub const REQ_SET_APP_ID: u16 = 3;
+    pub const REQ_SET_MAX_SIZE: u16 = 6;
+    pub const REQ_SET_MIN_SIZE: u16 = 7;
+    pub const REQ_SET_MAXIMIZED: u16 = 9;
+    pub const REQ_UNSET_MAXIMIZED: u16 = 10;
+    pub const REQ_SET_FULLSCREEN: u16 = 11;
+    pub const REQ_SET_MINIMIZED: u16 = 13;
+    // events
+    pub const EVT_CONFIGURE: u16 = 0;
+    pub const EVT_CLOSE: u16 = 1;
+    pub const EVT_CONFIGURE_BOUNDS: u16 = 2;
+    pub const SET_PARENT_ARGS: &[Arg] = &[Arg::Object];
+    pub const SET_TITLE_ARGS: &[Arg] = &[Arg::Str];
+    pub const SET_APP_ID_ARGS: &[Arg] = &[Arg::Str];
+    pub const SET_SIZE_ARGS: &[Arg] = &[Arg::Int, Arg::Int];
+    pub const NO_ARGS: &[Arg] = &[];
+}
+
 /// The global interface names a compositor advertises, with their version.
 pub const GLOBALS: &[(&str, u32, u32)] = &[
     // (interface, version, name-id we assign)
@@ -163,4 +233,5 @@ pub const GLOBALS: &[(&str, u32, u32)] = &[
     ("wl_shm", 1, 2),
     ("wl_seat", 7, 3),
     ("wl_output", 4, 4),
+    ("xdg_wm_base", 5, 5),
 ];

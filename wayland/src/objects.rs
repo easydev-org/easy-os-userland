@@ -25,6 +25,10 @@ pub enum Interface {
     Pointer,
     Keyboard,
     Output,
+    XdgWmBase,
+    XdgPositioner,
+    XdgSurface,
+    XdgToplevel,
     /// A client-side object we don't yet model (e.g. xdg_*); requests to it are
     /// ignored rather than fatal so a newer client can still connect.
     Unknown,
@@ -118,6 +122,26 @@ pub fn request_schema(iface: Interface, opcode: u16) -> Option<&'static [Arg]> {
         (Interface::Shm, shm::REQ_CREATE_POOL) => shm::CREATE_POOL_ARGS,
         (Interface::ShmPool, shm_pool::REQ_CREATE_BUFFER) => shm_pool::CREATE_BUFFER_ARGS,
         (Interface::ShmPool, shm_pool::REQ_RESIZE) => shm_pool::RESIZE_ARGS,
+        (Interface::XdgWmBase, crate::proto::xdg_wm_base::REQ_GET_XDG_SURFACE) => crate::proto::xdg_wm_base::GET_XDG_SURFACE_ARGS,
+        (Interface::XdgWmBase, crate::proto::xdg_wm_base::REQ_PONG) => crate::proto::xdg_wm_base::PONG_ARGS,
+        (Interface::XdgWmBase, crate::proto::xdg_wm_base::REQ_CREATE_POSITIONER) => &[Arg::NewId],
+        (Interface::XdgWmBase, crate::proto::xdg_wm_base::REQ_DESTROY) => &[],
+        (Interface::XdgSurface, crate::proto::xdg_surface::REQ_GET_TOPLEVEL) => crate::proto::xdg_surface::GET_TOPLEVEL_ARGS,
+        (Interface::XdgSurface, crate::proto::xdg_surface::REQ_SET_WINDOW_GEOMETRY) => crate::proto::xdg_surface::SET_WINDOW_GEOMETRY_ARGS,
+        (Interface::XdgSurface, crate::proto::xdg_surface::REQ_ACK_CONFIGURE) => crate::proto::xdg_surface::ACK_CONFIGURE_ARGS,
+        (Interface::XdgSurface, crate::proto::xdg_surface::REQ_DESTROY) => &[],
+        (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_SET_TITLE) => crate::proto::xdg_toplevel::SET_TITLE_ARGS,
+        (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_SET_APP_ID) => crate::proto::xdg_toplevel::SET_APP_ID_ARGS,
+        (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_SET_PARENT) => crate::proto::xdg_toplevel::SET_PARENT_ARGS,
+        (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_SET_MAX_SIZE) => crate::proto::xdg_toplevel::SET_SIZE_ARGS,
+        (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_SET_MIN_SIZE) => crate::proto::xdg_toplevel::SET_SIZE_ARGS,
+        (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_DESTROY)
+        | (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_SET_MAXIMIZED)
+        | (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_UNSET_MAXIMIZED)
+        | (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_SET_FULLSCREEN)
+        | (Interface::XdgToplevel, crate::proto::xdg_toplevel::REQ_SET_MINIMIZED) => &[],
+        (Interface::XdgPositioner, crate::proto::xdg_positioner::REQ_SET_SIZE) => crate::proto::xdg_positioner::SET_SIZE_ARGS,
+        (Interface::XdgPositioner, crate::proto::xdg_positioner::REQ_SET_ANCHOR_RECT) => crate::proto::xdg_positioner::SET_ANCHOR_RECT_ARGS,
         (Interface::Seat, crate::proto::seat::REQ_GET_POINTER) => crate::proto::seat::GET_POINTER_ARGS,
         (Interface::Seat, crate::proto::seat::REQ_GET_KEYBOARD) => crate::proto::seat::GET_KEYBOARD_ARGS,
         (Interface::Surface, surface::REQ_ATTACH) => surface::ATTACH_ARGS,

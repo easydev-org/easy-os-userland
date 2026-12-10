@@ -248,7 +248,10 @@ pub fn composite_surface(
                 continue;
             }
             let di = (dy * fb.stride_px + dx) as usize;
-            let out = if surf.opaque {
+            // XRGB8888 has no alpha: treat it as opaque (a=0 would otherwise be
+            // read as fully transparent). Only ARGB surfaces honor alpha.
+            let opaque = surf.opaque || matches!(buf.format, Format::Xrgb8888);
+            let out = if opaque {
                 src | 0xff00_0000
             } else {
                 blend_over(fb.pixels[di], src)

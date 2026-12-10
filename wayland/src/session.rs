@@ -22,6 +22,34 @@ pub enum OutEvent {
     ProtocolError,
 }
 
+/// A desktop window (an xdg_toplevel bound to a wl_surface).
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    pub id: u32,
+    pub surface: u32, // wl_surface object id
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub title: [u8; 32],
+    pub title_len: usize,
+    pub app_id: [u8; 32],
+    pub app_id_len: usize,
+    pub mapped: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+
+impl Window {
+    fn new(id: u32, surface: u32) -> Self {
+        Window { id, surface, x: 0, y: 0, width: 0, height: 0,
+                 title: [0; 32], title_len: 0, app_id: [0; 32], app_id_len: 0,
+                 mapped: false, maximized: false, fullscreen: false }
+    }
+    pub fn title_str(&self) -> &str { core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("") }
+    pub fn app_id_str(&self) -> &str { core::str::from_utf8(&self.app_id[..self.app_id_len]).unwrap_or("") }
+}
+
 /// A compositor instance bound to a fixed scanout framebuffer.
 pub struct Session<'fb> {
     pub fb: Framebuffer<'fb>,
@@ -29,6 +57,7 @@ pub struct Session<'fb> {
     pub pools: Store<ShmPool, 8>,
     pub buffers: Store<Buffer, 32>,
     pub surfaces: Store<Surface, 16>,
+    pub windows: Store<Window, 16>,
     pub frame: u64,
     /// Input state: pointer position (fixed point 24.8) and last button/key.
     pub pointer_x: i32,
@@ -38,6 +67,9 @@ pub struct Session<'fb> {
     /// Bytes of the last attached buffer's backing store. On easyos this would be
     /// the mapped shm region; for the pure session we keep a zero-filled model.
     zero_store: [u8; 4096],
+    /// Optional caller-supplied buffer pixels (the real shm region bytes, or a
+    /// test pattern). When set, `present` composites from these instead of zeros.
+    ext_store: Option<(&'static [u8], usize)>, // (bytes, buffer object id)
 }
 
 impl<'fb> Session<'fb> {
@@ -48,12 +80,14 @@ impl<'fb> Session<'fb> {
             pools: Store::new(),
             buffers: Store::new(),
             surfaces: Store::new(),
+            windows: Store::new(),
             frame: 0,
             pointer_x: 0,
             pointer_y: 0,
             last_button: 0,
             last_key: 0,
             zero_store: [0; 4096],
+            ext_store: None,
         };
         // object 1 is always wl_display
         s.objs.insert(Object { id: 1, iface: Interface::Display, version: 1, user: 0, alive: true });
@@ -78,6 +112,10 @@ impl<'fb> Session<'fb> {
             Interface::Compositor => self.on_compositor(&req),
             Interface::Shm => self.on_shm(&req),
             Interface::Seat => self.on_seat(&req),
+            Interface::XdgWmBase => self.on_xdg_wm_base(&req),
+            Interface::XdgSurface => self.on_xdg_surface(obj_id, &req),
+            Interface::XdgToplevel => self.on_xdg_toplevel(obj_id, &req),
+            Interface::XdgPositioner => None,
             Interface::ShmPool => self.on_shm_pool(obj_id, &req),
             Interface::Surface => self.on_surface(obj_id, &req),
             _ => None,
@@ -139,6 +177,8 @@ impl<'fb> Session<'fb> {
             Interface::Seat
         } else if str_eq(iface_name, b"wl_output") {
             Interface::Output
+        } else if str_eq(iface_name, b"xdg_wm_base") {
+            Interface::XdgWmBase
         } else {
             Interface::Unknown
         };
@@ -157,6 +197,66 @@ impl<'fb> Session<'fb> {
                 let id = Self::new_id(req, 0)?;
                 self.objs.insert(Object { id, iface: Interface::Keyboard, version: 1, user: 0, alive: true });
             }
+            _ => {}
+        }
+        None
+    }
+
+    fn on_xdg_wm_base(&mut self, req: &crate::objects::Request) -> Option<OutEvent> {
+        match req.header.opcode {
+            proto::xdg_wm_base::REQ_GET_XDG_SURFACE => {
+                let new_id = Self::new_id(req, 0)?;
+                let surface = Self::object(req, 1)?;
+                self.objs.insert(Object { id: new_id, iface: Interface::XdgSurface, version: 1, user: surface as u64, alive: true });
+            }
+            proto::xdg_wm_base::REQ_CREATE_POSITIONER => {
+                let id = Self::new_id(req, 0)?;
+                self.objs.insert(Object { id, iface: Interface::XdgPositioner, version: 1, user: 0, alive: true });
+            }
+            _ => {} // destroy, pong
+        }
+        None
+    }
+
+    fn on_xdg_surface(&mut self, xdg_obj: u32, req: &crate::objects::Request) -> Option<OutEvent> {
+        let surf_id = self.objs.get(xdg_obj).map(|o| o.user as u32)?;
+        match req.header.opcode {
+            proto::xdg_surface::REQ_GET_TOPLEVEL => {
+                let id = Self::new_id(req, 0)?;
+                let slot = self.windows.insert(Window::new(id, surf_id))?;
+                self.objs.insert(Object { id, iface: Interface::XdgToplevel, version: 1, user: slot as u64, alive: true });
+                // An initial configure would be sent to the client; we mark the
+                // window pending-map until the surface commits.
+            }
+            // set_window_geometry / ack_configure / destroy: no-op for the model
+            _ => {}
+        }
+        None
+    }
+
+    fn on_xdg_toplevel(&mut self, toplevel_obj: u32, req: &crate::objects::Request) -> Option<OutEvent> {
+        let slot = self.objs.get(toplevel_obj).map(|o| o.user as usize)?;
+        let w = self.windows.get_mut(slot)?;
+        match req.header.opcode {
+            proto::xdg_toplevel::REQ_SET_TITLE => {
+                if let Some(Value::Str(s)) = req.argv.get(0).copied().flatten() {
+                    let s = trim_nul(s);
+                    let n = s.len().min(31);
+                    w.title[..n].copy_from_slice(&s[..n]);
+                    w.title_len = n;
+                }
+            }
+            proto::xdg_toplevel::REQ_SET_APP_ID => {
+                if let Some(Value::Str(s)) = req.argv.get(0).copied().flatten() {
+                    let s = trim_nul(s);
+                    let n = s.len().min(31);
+                    w.app_id[..n].copy_from_slice(&s[..n]);
+                    w.app_id_len = n;
+                }
+            }
+            proto::xdg_toplevel::REQ_SET_MAXIMIZED => w.maximized = true,
+            proto::xdg_toplevel::REQ_UNSET_MAXIMIZED => w.maximized = false,
+            proto::xdg_toplevel::REQ_SET_FULLSCREEN => w.fullscreen = true,
             _ => {}
         }
         None
@@ -218,26 +318,27 @@ impl<'fb> Session<'fb> {
 
     fn on_surface(&mut self, surf_obj: u32, req: &crate::objects::Request) -> Option<OutEvent> {
         let slot = self.objs.get(surf_obj).map(|o| o.user as usize)?;
-        let surf = self.surfaces.get_mut(slot)?;
         match req.header.opcode {
             proto::surface::REQ_ATTACH => {
                 let b = Self::object(req, 0);
-                surf.attach(b);
+                self.surfaces.get_mut(slot)?.attach(b);
                 None
             }
             proto::surface::REQ_DAMAGE => {
-                surf.damage(Rect {
+                let r = Rect {
                     x: Self::num(req, 0).unwrap_or(0) as i32,
                     y: Self::num(req, 1).unwrap_or(0) as i32,
                     w: Self::num(req, 2).unwrap_or(0) as i32,
                     h: Self::num(req, 3).unwrap_or(0) as i32,
-                });
+                };
+                self.surfaces.get_mut(slot)?.damage(r);
                 None
             }
             proto::surface::REQ_COMMIT => {
-                let had = surf.commit();
-                let s = *surf;
+                let had = self.surfaces.get_mut(slot)?.commit();
+                let s = *self.surfaces.get(slot)?;
                 if had {
+                    self.place_window_for_surface(surf_obj, &s);
                     Some(self.present(&s))
                 } else {
                     None
@@ -247,38 +348,72 @@ impl<'fb> Session<'fb> {
         }
     }
 
-    /// Inject a pointer motion (surface-local fixed-point coords). A real
-    /// compositor calls this from an input-server event and forwards it to each
-    /// bound wl_pointer. Here it updates state and returns the surface under it.
+    /// If `surf_obj` backs an xdg window, map it and tile it (stacked vertically).
+    /// This is where "a window appears on screen" happens for a desktop client.
+    fn place_window_for_surface(&mut self, surf_obj: u32, s: &Surface) {
+        // window size = the surface's current buffer dimensions (fallback 64x64)
+        let (bw, bh) = match s.buffer {
+            Some(bid) => match self.objs.get(bid) {
+                Some(o) => match self.buffers.get(o.user as usize) {
+                    Some(b) if b.width > 0 && b.height > 0 => (b.width, b.height),
+                    _ => (64, 64),
+                },
+                None => (64, 64),
+            },
+            None => (64, 64),
+        };
+        // compute vertical stacking offset from already-mapped windows
+        let mut y_stack = 0i32;
+        for slot in 0..16 {
+            if let Some(w) = self.windows.get(slot) {
+                if w.mapped && w.surface != surf_obj {
+                    y_stack += w.height + 8;
+                }
+            }
+        }
+        for slot in 0..16 {
+            let matches = matches!(self.windows.get(slot), Some(w) if w.surface == surf_obj);
+            if matches {
+                if let Some(w) = self.windows.get_mut(slot) {
+                    if !w.mapped {
+                        w.x = 0;
+                        w.y = y_stack;
+                        w.width = bw;
+                        w.height = bh;
+                        w.mapped = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Supply the backing pixel bytes for a buffer object (the client's mapped shm
+    /// region on easyos, or a test pattern). `present` composites from these.
+    pub fn set_buffer_pixels(&mut self, buffer_obj: u32, bytes: &'static [u8]) {
+        self.ext_store = Some((bytes, buffer_obj as usize));
+    }
+
+    /// Inject a pointer motion (surface-local fixed-point 24.8 coords).
     pub fn pointer_motion(&mut self, x_fixed: i32, y_fixed: i32) {
         self.pointer_x = x_fixed;
         self.pointer_y = y_fixed;
     }
-
-    /// Inject a button event (wayland button code + pressed/released state).
+    /// Inject a button event.
     pub fn pointer_button(&mut self, button: u32, pressed: bool) {
         self.last_button = if pressed { button } else { 0 };
     }
-
     /// Inject a keyboard key event.
     pub fn keyboard_key(&mut self, keycode: u32, pressed: bool) {
         self.last_key = if pressed { keycode } else { 0 };
     }
-
-    /// Whether a wl_pointer object has been created (a client subscribed to input).
-    pub fn has_pointer(&self) -> bool {
-        self.objs_has_iface(Interface::Pointer)
-    }
-    /// Whether a wl_keyboard object has been created.
-    pub fn has_keyboard(&self) -> bool {
-        self.objs_has_iface(Interface::Keyboard)
-    }
+    /// Whether a wl_pointer has been created (a client subscribed to pointer input).
+    pub fn has_pointer(&self) -> bool { self.objs_has_iface(Interface::Pointer) }
+    /// Whether a wl_keyboard has been created.
+    pub fn has_keyboard(&self) -> bool { self.objs_has_iface(Interface::Keyboard) }
     fn objs_has_iface(&self, want: Interface) -> bool {
         for id in 1..0x10000u32 {
             if let Some(o) = self.objs.get(id) {
-                if o.iface == want {
-                    return true;
-                }
+                if o.iface == want { return true; }
             }
         }
         false
@@ -289,15 +424,25 @@ impl<'fb> Session<'fb> {
             if let Some(obj) = self.objs.get(buf_id) {
                 let bslot = obj.user as usize;
                 if let Some(buf) = self.buffers.get(bslot).copied() {
-                    let need = buf.byte_len().min(self.zero_store.len());
-                    let store = self.zero_store;
-                    composite_surface(&mut self.fb, s, &buf, &store[..need]);
+                    let need = buf.byte_len();
+                    let src: &[u8] = match self.ext_store {
+                        Some((bytes, bid)) if bid == buf.id as usize => {
+                            if bytes.len() >= need { &bytes[..need] } else { &self.zero_store[..need.min(self.zero_store.len())] }
+                        }
+                        _ => &self.zero_store[..need.min(self.zero_store.len())],
+                    };
+                    #[cfg(feature = "dbgprint")] {}
+                    composite_surface(&mut self.fb, s, &buf, src);
                 }
             }
         }
         self.frame = self.frame.wrapping_add(1);
         OutEvent::Frame { counter: self.frame, hash: fnv1a(self.fb.pixels) }
     }
+}
+
+fn trim_nul(s: &[u8]) -> &[u8] {
+    match s.iter().position(|&c| c == 0) { Some(i) => &s[..i], None => s }
 }
 
 fn str_eq(a: &[u8], b: &[u8]) -> bool {
@@ -425,6 +570,75 @@ mod tests {
         assert_eq!(s.last_button, 0x110);
         s.keyboard_key(30, true); // KEY_A
         assert_eq!(s.last_key, 30);
+    }
+
+    #[test]
+    fn xdg_shell_creates_and_maps_window() {
+        let mut px = fbpx(32 * 32);
+        let fb = Framebuffer::new(32, 32, 32, &mut px).unwrap();
+        let mut s = Session::new(fb);
+        let mut buf = [0u8; 256];
+
+        // get_registry
+        let n = encode(1, proto::display::REQ_GET_REGISTRY, &[Arg::NewId], &[V::NewId(2)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        // bind wl_compositor(1)->3, wl_shm(2)->4, xdg_wm_base(5)->5
+        let comp = b"wl_compositor\0";
+        let n = encode(2, proto::registry::REQ_BIND, &[Arg::Uint, Arg::Str, Arg::Uint, Arg::NewId],
+            &[V::Uint(1), V::Str(comp), V::Uint(4), V::NewId(3)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let shm = b"wl_shm\0";
+        let n = encode(2, proto::registry::REQ_BIND, &[Arg::Uint, Arg::Str, Arg::Uint, Arg::NewId],
+            &[V::Uint(2), V::Str(shm), V::Uint(1), V::NewId(4)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let wm = b"xdg_wm_base\0";
+        let n = encode(2, proto::registry::REQ_BIND, &[Arg::Uint, Arg::Str, Arg::Uint, Arg::NewId],
+            &[V::Uint(5), V::Str(wm), V::Uint(5), V::NewId(5)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        assert_eq!(s.objs.get(5).unwrap().iface, Interface::XdgWmBase);
+
+        // create wl_surface(6)
+        let n = encode(3, proto::compositor::REQ_CREATE_SURFACE, &[Arg::NewId], &[V::NewId(6)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        // xdg_wm_base.get_xdg_surface(new 7, surface 6)
+        let n = encode(5, proto::xdg_wm_base::REQ_GET_XDG_SURFACE, &[Arg::NewId, Arg::Object],
+            &[V::NewId(7), V::Object(6)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        assert_eq!(s.objs.get(7).unwrap().iface, Interface::XdgSurface);
+        // xdg_surface.get_toplevel(new 8)
+        let n = encode(7, proto::xdg_surface::REQ_GET_TOPLEVEL, &[Arg::NewId], &[V::NewId(8)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        assert_eq!(s.objs.get(8).unwrap().iface, Interface::XdgToplevel);
+        // set_title + set_app_id
+        let t = b"Terminal\0";
+        let n = encode(8, proto::xdg_toplevel::REQ_SET_TITLE, &[Arg::Str], &[V::Str(t)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let a = b"org.easy.term\0";
+        let n = encode(8, proto::xdg_toplevel::REQ_SET_APP_ID, &[Arg::Str], &[V::Str(a)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let wslot = s.objs.get(8).unwrap().user as usize;
+        assert_eq!(s.windows.get(wslot).unwrap().title_str(), "Terminal");
+        assert_eq!(s.windows.get(wslot).unwrap().app_id_str(), "org.easy.term");
+
+        // create shm pool + buffer(9) 32x32, attach, commit -> window maps
+        let n = encode(4, proto::shm::REQ_CREATE_POOL, &[Arg::NewId, Arg::Fd, Arg::Int],
+            &[V::NewId(10), V::Fd(0), V::Int(32 * 32 * 4)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let n = encode(10, proto::shm_pool::REQ_CREATE_BUFFER,
+            &[Arg::NewId, Arg::Int, Arg::Int, Arg::Int, Arg::Int, Arg::Int],
+            &[V::NewId(9), V::Int(0), V::Int(32), V::Int(32), V::Int(128), V::Int(1)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let n = encode(6, proto::surface::REQ_ATTACH, &[Arg::Object, Arg::Int, Arg::Int],
+            &[V::Object(9), V::Int(0), V::Int(0)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let n = encode(6, proto::surface::REQ_COMMIT, &[], &[], &mut buf).unwrap();
+        let ev = s.handle(&buf[..n]);
+        assert!(matches!(ev, Some(OutEvent::Frame { .. })));
+        // the window is now mapped with geometry from its buffer
+        let w = s.windows.get(wslot).unwrap();
+        assert!(w.mapped);
+        assert_eq!(w.width, 32);
+        assert_eq!(w.height, 32);
     }
 
     #[test]

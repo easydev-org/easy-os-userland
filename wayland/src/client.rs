@@ -10,7 +10,7 @@
 //! delivers an 8-word chunk, so the same code works over easyos IPC and over a
 //! host test harness (Vec).
 
-use crate::proto::{compositor, display, registry, shm, shm_pool, surface};
+use crate::proto::{self, compositor, display, registry, shm, shm_pool, surface};
 use crate::wire::{encode, Arg, Value};
 
 /// IPC word limit per message (matches the kernel's `MSG_WORDS`).
@@ -29,6 +29,9 @@ pub struct Connection {
     pub surface: u32,
     pub pool: u32,
     pub buffer: u32,
+    pub xdg_wm_base: u32,
+    pub xdg_surface: u32,
+    pub xdg_toplevel: u32,
 }
 
 impl Connection {
@@ -43,6 +46,9 @@ impl Connection {
             surface: 0,
             pool: 0,
             buffer: 0,
+            xdg_wm_base: 0,
+            xdg_surface: 0,
+            xdg_toplevel: 0,
         }
     }
 
@@ -104,6 +110,8 @@ impl Connection {
             self.compositor = id;
         } else if iface_trim(iface) == b"wl_shm" {
             self.shm = id;
+        } else if iface_trim(iface) == b"xdg_wm_base" {
+            self.xdg_wm_base = id;
         }
         let reg = self.registry;
         self.push(
@@ -139,7 +147,7 @@ impl Connection {
             self.pool,
             shm_pool::REQ_CREATE_BUFFER,
             shm_pool::CREATE_BUFFER_ARGS,
-            &[Value::NewId(id), Value::Int(offset), Value::Int(w), Value::Int(h), Value::Int(stride), Value::Uint(format)],
+            &[Value::NewId(id), Value::Int(offset), Value::Int(w), Value::Int(h), Value::Int(stride), Value::Int(format as i32)],
         );
         id
     }
@@ -157,6 +165,37 @@ impl Connection {
     /// wl_surface.commit().
     pub fn commit(&mut self) {
         self.push(self.surface, surface::REQ_COMMIT, &[], &[]);
+    }
+
+    // ---- xdg-shell (desktop windows) ----
+    /// xdg_wm_base.get_xdg_surface(new_id, wl_surface) -> xdg_surface id.
+    pub fn get_xdg_surface(&mut self, surface: u32) -> u32 {
+        let id = self.alloc();
+        self.xdg_surface = id;
+        self.push(self.xdg_wm_base, proto::xdg_wm_base::REQ_GET_XDG_SURFACE,
+            proto::xdg_wm_base::GET_XDG_SURFACE_ARGS, &[Value::NewId(id), Value::Object(surface)]);
+        id
+    }
+
+    /// xdg_surface.get_toplevel(new_id) -> xdg_toplevel id.
+    pub fn get_toplevel(&mut self) -> u32 {
+        let id = self.alloc();
+        self.xdg_toplevel = id;
+        self.push(self.xdg_surface, proto::xdg_surface::REQ_GET_TOPLEVEL,
+            proto::xdg_surface::GET_TOPLEVEL_ARGS, &[Value::NewId(id)]);
+        id
+    }
+
+    /// xdg_toplevel.set_title(title).
+    pub fn set_title(&mut self, title: &[u8]) {
+        self.push(self.xdg_toplevel, proto::xdg_toplevel::REQ_SET_TITLE,
+            proto::xdg_toplevel::SET_TITLE_ARGS, &[Value::Str(title)]);
+    }
+
+    /// xdg_toplevel.set_app_id(app_id).
+    pub fn set_app_id(&mut self, app_id: &[u8]) {
+        self.push(self.xdg_toplevel, proto::xdg_toplevel::REQ_SET_APP_ID,
+            proto::xdg_toplevel::SET_APP_ID_ARGS, &[Value::Str(app_id)]);
     }
 }
 
