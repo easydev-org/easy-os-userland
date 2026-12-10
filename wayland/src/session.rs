@@ -66,7 +66,7 @@ pub struct Session<'fb> {
     pub last_key: u32,
     /// Bytes of the last attached buffer's backing store. On easyos this would be
     /// the mapped shm region; for the pure session we keep a zero-filled model.
-    zero_store: [u8; 4096],
+    zero_store: [u8; 16384],
     /// Optional caller-supplied buffer pixels (the real shm region bytes, or a
     /// test pattern). When set, `present` composites from these instead of zeros.
     ext_store: Option<(&'static [u8], usize)>, // (bytes, buffer object id)
@@ -86,7 +86,7 @@ impl<'fb> Session<'fb> {
             pointer_y: 0,
             last_button: 0,
             last_key: 0,
-            zero_store: [0; 4096],
+            zero_store: [0; 16384],
             ext_store: None,
         };
         // object 1 is always wl_display
@@ -384,6 +384,27 @@ impl<'fb> Session<'fb> {
                     }
                 }
             }
+        }
+    }
+
+    /// Fill the internal source store with a deterministic XRGB8888 gradient (a
+    /// stand-in for a client's wl_shm buffer contents). Demonstrates the full
+    /// pixel path: this content is composited into the scanout framebuffer.
+    pub fn paint_test_pattern(&mut self, w: usize, h: usize) {
+        let mut y = 0;
+        while y < h {
+            let mut x = 0;
+            while x < w {
+                let r = (x * 255 / w.max(1)) as u32;
+                let g = (y * 255 / h.max(1)) as u32;
+                let px = (r << 16) | (g << 8) | 0x40;
+                let o = (y * w + x) * 4;
+                if o + 4 <= self.zero_store.len() {
+                    self.zero_store[o..o + 4].copy_from_slice(&px.to_le_bytes());
+                }
+                x += 1;
+            }
+            y += 1;
         }
     }
 
