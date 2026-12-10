@@ -1,0 +1,10 @@
+# Build outputs
+/build/
+/servers/build/
+/wayland/target/
+/servers/*/target/
+
+# Editor / OS cruft
+*.swp
+*~
+.DS_Store

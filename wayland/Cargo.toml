@@ -1,0 +1,12 @@
+[package]
+name = "wayland"
+version = "0.1.0"
+edition = "2021"
+description = "Native Wayland protocol stack for easyos (no libwayland)"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"
+
+# no_std by default when compiled for a bare-metal target (see src/lib.rs
+# cfg_attr). Tests run on the host with std.

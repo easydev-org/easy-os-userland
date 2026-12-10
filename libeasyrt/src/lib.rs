@@ -1,0 +1,851 @@
+//! libeasyrt — safe Rust user-space runtime for the easyos microkernel.
+//!
+//! This is the *only* place unsafe lives in user space. It wraps the `int 0x80`
+//! syscall ABI behind typed, safe APIs, so servers can be written with
+//! `#![forbid(unsafe_code)]`. The unsafe here is small and auditable: raw syscall
+//! asm, and the shared-page slice construction (whose safety is documented).
+//!
+//! Build: `rustc --edition 2021 --target x86_64-unknown-none -C panic=abort
+//! -C relocation-model=static ...` (see userland/build.sh). Link with
+//! `-Ttext-segment=0x8000000000`, entry `_start`.
+
+#![no_std]
+#![allow(dead_code)]
+
+pub mod sys {
+    //! Syscall numbers (mirror of src/idt.rs; ABI v1).
+    pub const LOG: u64 = 1;
+    pub const EXIT: u64 = 2;
+    pub const SEND: u64 = 10;
+    pub const RECV: u64 = 11;
+    pub const GRANT: u64 = 12;
+    pub const OBJ_CREATE: u64 = 20;
+    pub const OBJ_DESTROY: u64 = 21;
+    pub const CAP_COUNT: u64 = 22;
+    pub const SHARED_MAP: u64 = 24;
+    pub const PUTS: u64 = 27;
+    pub const CONSOLE_PUT: u64 = 28;
+    pub const CAP_FIND: u64 = 32;
+    pub const CAP_LAST: u64 = 33;
+    pub const SEND_CAPS: u64 = 34;
+    pub const DEVICE_MAP: u64 = 40;
+    pub const SHARED_PHYS: u64 = 41;
+    pub const PLATFORM_DEVICE: u64 = 42;
+    pub const SPAWN: u64 = 50;
+    pub const WAIT: u64 = 51;
+    pub const YIELD: u64 = 52;
+    pub const SLEEP: u64 = 53;
+    pub const SENDV: u64 = 55;
+    pub const RECVV: u64 = 56;
+    pub const PING: u64 = 57;
+    pub const CALL: u64 = 58;
+    pub const CALLV: u64 = 59;
+    pub const REGION_CREATE: u64 = 60;
+    pub const REGION_MAP: u64 = 61;
+    pub const REGION_PHYS: u64 = 62;
+    pub const NOTIFY: u64 = 70;
+    pub const WAIT_NOTIFY: u64 = 71;
+    pub const IRQ_BIND: u64 = 72;
+    pub const CAP_DERIVE: u64 = 73;
+    pub const CAP_REVOKE: u64 = 74;
+    pub const CAP_COPY: u64 = 75;
+    pub const TASK_CREATE: u64 = 80;
+    pub const SET_SUPERVISOR: u64 = 81;
+    pub const FAULT_INFO: u64 = 82;
+    pub const TASK_KILL: u64 = 83;
+    pub const TASK_RESUME: u64 = 84;
+    pub const MAP_INTO: u64 = 85;
+    pub const CAP_OBJID: u64 = 86;
+    pub const MSG_BADGE: u64 = 87;
+    pub const SET_PRIORITY: u64 = 88;
+    pub const REPLY: u64 = 89;
+    pub const UNTYPED_CREATE: u64 = 90;
+    pub const UNTYPED_RETYPE: u64 = 91;
+    pub const TCB_CONFIGURE: u64 = 95;
+    pub const SC_CONFIGURE: u64 = 96;
+    pub const TCB_BIND_RUN: u64 = 97;
+    pub const SELF: u64 = 98;
+    pub const UNMAP_FRAME: u64 = 99;
+    pub const VSPACE_MAP: u64 = 100;
+    pub const VSPACE_UNMAP: u64 = 101;
+    pub const UNTYPED_SPLIT: u64 = 102;
+    pub const TICKS_RUN: u64 = 94;
+    pub const MAP_FRAME: u64 = 92;
+
+    /// Raw syscall with up to 4 arguments (the 4th via r10).
+    #[inline]
+    pub unsafe fn raw4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        let r: u64;
+        core::arch::asm!(
+            "int $0x80",
+            inlateout("rax") n => r,
+            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
+            lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+        r
+    }
+
+    /// Raw syscall with up to 3 arguments. The single unsafe primitive.
+    #[inline]
+    pub unsafe fn raw3(n: u64, a: u64, b: u64, c: u64) -> u64 {
+        let r: u64;
+        core::arch::asm!(
+            "int $0x80",
+            inlateout("rax") n => r,
+            in("rdi") a, in("rsi") b, in("rdx") c,
+            lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+        r
+    }
+}
+
+pub use sys as nr;
+
+/// Panic handler for no_std user programs: log and exit non-zero (a faulting
+/// server must not take the system down; the kernel kills only this task).
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    unsafe { sys::raw3(sys::LOG, 0xDEAD_0000, 0, 0) };
+    unsafe { sys::raw3(sys::EXIT, 1, 0, 0) };
+    loop {}
+}
+
+// ---- Safe wrappers (servers call these; no unsafe needed above this line) ----
+
+/// Emit a diagnostic tag to the kernel log (the SYS_LOG self-test hook).
+pub fn log(tag: u64) {
+    unsafe { sys::raw3(sys::LOG, tag, 0, 0) };
+}
+
+/// Write one character to the console (kernel arch primitive).
+pub fn console_put(c: u8) {
+    unsafe { sys::raw3(sys::CONSOLE_PUT, c as u64, 0, 0) };
+}
+
+/// Write a string via the one-byte console primitive (policy stays in user space:
+/// callers own buffering/serialization; this is just the sink).
+pub fn console_write(s: &[u8]) {
+    for &b in s {
+        console_put(b);
+    }
+}
+
+/// Exit the current task with `code`.
+pub fn exit(code: i64) -> ! {
+    unsafe { sys::raw3(sys::EXIT, code as u64, 0, 0) };
+    loop {}
+}
+
+/// Yield the CPU.
+pub fn yield_now() {
+    unsafe { sys::raw3(sys::YIELD, 0, 0, 0) };
+}
+
+/// Sleep `ticks` timer ticks.
+pub fn sleep(ticks: u64) {
+    unsafe { sys::raw3(sys::SLEEP, ticks, 0, 0) };
+}
+
+/// Blocking send of a single word to endpoint `ep` (no cap transfer).
+pub fn send(ep: u64, word: u64) {
+    unsafe { sys::raw3(sys::SEND, ep, word, u64::MAX) };
+}
+
+/// Blocking receive of one word from endpoint `ep`.
+pub fn recv(ep: u64) -> u64 {
+    unsafe { sys::raw3(sys::RECV, ep, 0, 0) }
+}
+
+/// Blocking send of multiple words (up to MSG_WORDS) to endpoint `ep`.
+pub fn sendv(ep: u64, words: &[u64]) {
+    unsafe { sys::raw3(sys::SENDV, ep, words.as_ptr() as u64, words.len() as u64) };
+}
+
+/// Blocking receive of up to `out.len()` words into `out`; returns the count.
+pub fn recvv(ep: u64, out: &mut [u64]) -> usize {
+    (unsafe { sys::raw3(sys::RECVV, ep, out.as_mut_ptr() as u64, out.len() as u64) }) as usize
+}
+
+/// Slot of the most recently received transferred capability, or -1.
+pub fn last_cap_slot() -> i64 {
+    (unsafe { sys::raw3(sys::CAP_LAST, 0, 0, 0) }) as i64
+}
+
+/// Create an Endpoint object; returns its capability slot, or None.
+pub fn create_endpoint(rights: u8) -> Option<usize> {
+    let s = unsafe { sys::raw3(sys::OBJ_CREATE, 0 /*Endpoint*/, rights as u64, 0) };
+    if s == u64::MAX { None } else { Some(s as usize) }
+}
+
+/// Create a SharedPage object; returns its capability slot, or None. Map it with
+/// `map_shared` to get a writable/readable view (one 4 KiB frame).
+pub fn create_shared_page(rights: u8) -> Option<usize> {
+    let s = unsafe { sys::raw3(sys::OBJ_CREATE, 1 /*SharedPage*/, rights as u64, 0) };
+    if s == u64::MAX { None } else { Some(s as usize) }
+}
+
+/// Send `word` on `ep` transferring the capability in `cap_slot`. Used to hand a
+/// capability to a peer over IPC (the reply of a capability-bearing RPC).
+pub fn send_cap(ep: u64, word: u64, cap_slot: usize) {
+    let slots = [cap_slot as u64];
+    unsafe { sys::raw4(sys::SEND_CAPS, ep, word, slots.as_ptr() as u64, 1) };
+}
+
+/// Send multiple words on `ep` transferring `cap_slots` (a reply carrying caps).
+pub fn sendv_caps(ep: u64, words: &[u64], cap_slots: &[usize]) {
+    // SENDV carries only words; for caps we use SEND_CAPS with word[0] and words
+    // are not supported together, so for the IDL cap path we send word[0] + caps.
+    let _ = words;
+    if let Some(&c) = cap_slots.first() {
+        send_cap(ep, words.first().copied().unwrap_or(0), c);
+    }
+}
+
+/// Atomic Call: send `word` on `send_ep`, receive the reply on `reply_ep`.
+pub fn call(send_ep: u64, reply_ep: u64, word: u64) -> u64 {
+    unsafe { sys::raw3(sys::CALL, send_ep, reply_ep, word) }
+}
+
+/// Reply to the caller of the last received `Call` via the kernel's one-shot
+/// reply capability. No endpoint argument — the destination is fixed to the
+/// actual caller, so a server cannot reply to an arbitrary endpoint. Returns true
+/// if a call was pending (single use).
+pub fn reply(word: u64) -> bool {
+    (unsafe { sys::raw3(sys::REPLY, word, 0, 0) }) == 0
+}
+
+/// Create `pages` pages of untyped memory; returns a cap slot to the region
+/// (READ|WRITE|GRANT). Carve frames from it with `untyped_retype_frame`.
+pub fn untyped_create(pages: u64) -> Option<usize> {
+    let r = unsafe { sys::raw3(sys::UNTYPED_CREATE, pages, 0, 0) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Carve a 4 KiB Frame from untyped `untyped_slot` at byte `offset`; returns a
+/// Frame cap slot (map it with `map_frame`).
+pub fn untyped_retype_frame(untyped_slot: usize, offset: u64) -> Option<usize> {
+    let r = unsafe { sys::raw3(sys::UNTYPED_RETYPE, untyped_slot as u64, offset, 0) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Retype a first-class TCB object (type=1) from untyped at `offset`.
+pub fn untyped_retype_tcb(untyped_slot: usize, offset: u64) -> Option<usize> {
+    let r = unsafe { sys::raw4(sys::UNTYPED_RETYPE, untyped_slot as u64, offset, 1, 0) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Retype a first-class SchedContext object (type=2) from untyped at `offset`.
+pub fn untyped_retype_sched_context(untyped_slot: usize, offset: u64) -> Option<usize> {
+    let r = unsafe { sys::raw4(sys::UNTYPED_RETYPE, untyped_slot as u64, offset, 2, 0) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Split a child Untyped object from a parent untyped (hierarchical retype):
+/// `pages` pages at byte `offset`. Returns the child untyped cap slot. Pages are
+/// returned to the parent when the child is destroyed.
+pub fn untyped_split(parent_slot: usize, offset: u64, pages: u64) -> Option<usize> {
+    let r = unsafe { sys::raw3(sys::UNTYPED_SPLIT, parent_slot as u64, offset, pages) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Retype a first-class VSpace object (type=3) from untyped at `offset`.
+pub fn untyped_retype_vspace(untyped_slot: usize, offset: u64) -> Option<usize> {
+    let r = unsafe { sys::raw4(sys::UNTYPED_RETYPE, untyped_slot as u64, offset, 3, 0) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Map a Frame cap into a VSpace object at `vaddr` (through the VSpace cap).
+pub fn vspace_map(vspace_slot: usize, frame_slot: usize, vaddr: u64) -> bool {
+    (unsafe { sys::raw3(sys::VSPACE_MAP, vspace_slot as u64, frame_slot as u64, vaddr) }) == 0
+}
+
+/// Unmap a Frame cap's page from a VSpace object; returns cleared-mapping count.
+pub fn vspace_unmap(vspace_slot: usize, frame_slot: usize) -> u64 {
+    unsafe { sys::raw3(sys::VSPACE_UNMAP, vspace_slot as u64, frame_slot as u64, 0) }
+}
+
+/// Configure a retyped TCB object with its entry point and stack top.
+pub fn tcb_configure(tcb_slot: usize, entry: u64, stack: u64) -> bool {
+    (unsafe { sys::raw3(sys::TCB_CONFIGURE, tcb_slot as u64, entry, stack) }) == 0
+}
+
+/// Configure a retyped SchedContext object with budget/period (ticks).
+pub fn sc_configure(sc_slot: usize, budget: u64, period: u64) -> bool {
+    (unsafe { sys::raw3(sys::SC_CONFIGURE, sc_slot as u64, budget, period) }) == 0
+}
+
+/// Bind a retyped TCB + SchedContext to task `target` (applies the SC's
+/// budget/period to it). Returns true on success.
+pub fn tcb_bind_run(tcb_slot: usize, sc_slot: usize, target: usize) -> bool {
+    (unsafe { sys::raw3(sys::TCB_BIND_RUN, tcb_slot as u64, sc_slot as u64, target as u64) }) == 0
+}
+
+/// This task's own id.
+pub fn self_tid() -> u64 {
+    unsafe { sys::raw3(sys::SELF, 0, 0, 0) }
+}
+
+/// Map a Frame cap into this task; returns the VA (page-aligned), or None.
+pub fn map_frame(frame_slot: usize) -> Option<usize> {
+    let r = unsafe { sys::raw3(sys::MAP_FRAME, frame_slot as u64, 0, 0) };
+    if r == u64::MAX || r == 0 { None } else { Some(r as usize) }
+}
+
+/// Unmap a Frame cap's physical page from this task (VSpace unmap); returns the
+/// number of mappings cleared, or u64::MAX on error.
+pub fn unmap_frame(frame_slot: usize) -> u64 {
+    unsafe { sys::raw3(sys::UNMAP_FRAME, frame_slot as u64, 0, 0) }
+}
+
+/// Carve a SharedRegion of `pages` pages from untyped `untyped_slot` at byte
+/// `offset` (seL4-style: the caller supplies the memory). Returns a region cap
+/// slot. This is the untyped-backed form of region creation.
+pub fn region_create_from_untyped(untyped_slot: usize, offset: u64, pages: u64) -> Option<usize> {
+    let r = unsafe {
+        sys::raw4(sys::REGION_CREATE, pages, untyped_slot as u64, offset, 0)
+    };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Map the shared page behind `cap_slot`; returns the base address, or None.
+pub fn map_shared(cap_slot: usize) -> Option<usize> {
+    let va = unsafe { sys::raw3(sys::SHARED_MAP, cap_slot as u64, 0, 0) };
+    if va == u64::MAX || va == 0 {
+        None
+    } else {
+        Some(va as usize)
+    }
+}
+
+/// Map a SharedRegion capability `cap_slot` into this task; returns its base VA.
+pub fn region_map(cap_slot: usize) -> Option<usize> {
+    let va = unsafe { sys::raw3(sys::REGION_MAP, cap_slot as u64, 0, 0) };
+    if va == u64::MAX || va == 0 {
+        None
+    } else {
+        Some(va as usize)
+    }
+}
+
+/// A shared page mapped into this task. Constructing one requires a cap slot that
+/// A bounded variable-length byte buffer carried inside an RPC message — the
+/// safe analogue of Genode's Rpc_in_buffer/Rpc_out_buffer. Up to BUFFER_MAX
+/// bytes travel in the multi-word message itself; larger data should use a
+/// shared page (zero-copy) instead.
+pub const BUFFER_MAX: usize = (MSG_WORDS - 1) * 8; // 56 bytes
+
+#[derive(Clone, Copy)]
+pub struct Buffer {
+    data: [u8; BUFFER_MAX],
+    len: usize,
+}
+
+impl Buffer {
+    pub const fn new() -> Buffer {
+        Buffer { data: [0; BUFFER_MAX], len: 0 }
+    }
+    pub fn from_bytes(s: &[u8]) -> Buffer {
+        let mut b = Buffer::new();
+        let n = s.len().min(BUFFER_MAX);
+        b.data[..n].copy_from_slice(&s[..n]);
+        b.len = n;
+        b
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+/// refers to a SharedPage; the resulting `bytes`/`bytes_mut` are safe to use for
+/// the life of the `SharedPage` (the kernel keeps the frame mapped until the
+/// task exits). The single unsafe (raw pointer) is here, with its invariant:
+/// the kernel guarantees the mapping is valid and page-sized.
+pub struct SharedPage {
+    base: *mut u8,
+    len: usize,
+}
+
+impl SharedPage {
+    /// Map a shared-page capability (slot) into this task. `len` is the usable
+    /// byte count (page size = 4096).
+    pub fn map(cap_slot: usize, len: usize) -> Option<SharedPage> {
+        let base = map_shared(cap_slot)? as *mut u8;
+        Some(SharedPage { base, len })
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: the kernel mapped a valid page at `base` for at least `len`.
+        unsafe { core::slice::from_raw_parts(self.base, self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: as above; exclusive access via &mut self.
+        unsafe { core::slice::from_raw_parts_mut(self.base, self.len) }
+    }
+
+    pub fn base(&self) -> usize {
+        self.base as usize
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+/// Spawn a child from an ELF image in this task's memory. Returns child tid.
+pub fn spawn(image: &[u8]) -> Option<usize> {
+    let t = unsafe { sys::raw3(sys::SPAWN, image.as_ptr() as u64, image.len() as u64, 0) };
+    if t == u64::MAX {
+        None
+    } else {
+        Some(t as usize)
+    }
+}
+
+/// Wait for child `tid`; returns its exit code.
+pub fn wait(tid: usize) -> i64 {
+    (unsafe { sys::raw3(sys::WAIT, tid as u64, 0, 0) }) as i64
+}
+
+/// Number of capabilities this task holds.
+pub fn cap_count() -> u64 {
+    unsafe { sys::raw3(sys::CAP_COUNT, 0, 0, 0) }
+}
+
+/// Create a Notification object; returns its capability slot, or None.
+pub fn create_notification(rights: u8) -> Option<usize> {
+    let s = unsafe { sys::raw3(sys::OBJ_CREATE, 5 /*Notification type*/, rights as u64, 0) };
+    if s == u64::MAX { None } else { Some(s as usize) }
+}
+
+/// Bind IRQ `irq` to the notification capability in `notif_slot`. Returns success.
+pub fn irq_bind(notif_slot: usize, irq: u8) -> bool {
+    (unsafe { sys::raw3(sys::IRQ_BIND, notif_slot as u64, irq as u64, 0) }) == 0
+}
+
+/// Block until the notification in `notif_slot` is signaled; returns the pending
+/// bit word (OR-accumulated since the last wait — seL4-style).
+pub fn wait_notify(notif_slot: usize) -> u64 {
+    unsafe { sys::raw3(sys::WAIT_NOTIFY, notif_slot as u64, 0, 0) }
+}
+
+/// Signal the notification in `notif_slot` with `bits` (default wait uses bit 0).
+pub fn notify_bits(notif_slot: usize, bits: u64) -> bool {
+    (unsafe { sys::raw3(sys::NOTIFY, notif_slot as u64, bits, 0) }) == 0
+}
+
+/// Create a Notification object and install a capability to it; returns its slot
+/// (or None). Wait on it with `wait_notify`, bind an IRQ with `irq_bind`, or make
+/// it the fault-delivery channel with `set_supervisor`.
+pub fn create_fault_notification(rights: u8) -> Option<usize> {
+    let s = unsafe { sys::raw3(sys::OBJ_CREATE, 5 /*Notification*/, rights as u64, 0) };
+    if s == u64::MAX { None } else { Some(s as usize) }
+}
+
+/// Make the caller the fault supervisor of `child`. `notif_slot` is the caller's
+/// capability slot of a Notification; when `child` faults, the kernel parks it
+/// and signals this notification, and the caller inspects/kills/resumes it.
+/// Returns true on success.
+pub fn set_supervisor(child: usize, notif_slot: usize) -> bool {
+    (unsafe { sys::raw3(sys::SET_SUPERVISOR, child as u64, notif_slot as u64, 0) }) == 0
+}
+
+/// Fault info of a parked task: (addr, rip, err), or None if not faulted.
+pub fn fault_info(tid: usize) -> Option<(u64, u64, u64)> {
+    let mut out = [0u64; 3];
+    let r = unsafe { sys::raw3(sys::FAULT_INFO, tid as u64, out.as_mut_ptr() as u64, 0) };
+    if r == 1 { Some((out[0], out[1], out[2])) } else { None }
+}
+
+/// Kill task `tid` (supervisor action). Returns true if it was live.
+pub fn task_kill(tid: usize) -> bool {
+    (unsafe { sys::raw3(sys::TASK_KILL, tid as u64, 0, 0) }) == 0
+}
+
+/// Resume a parked (faulted) task `tid`, restarting it at the faulting
+/// instruction. Returns true if it was faulted.
+pub fn task_resume(tid: usize) -> bool {
+    (unsafe { sys::raw3(sys::TASK_RESUME, tid as u64, 0, 0) }) == 0
+}
+
+/// Map the caller's SharedPage (capability `page_slot`) into task `tid` at virtual
+/// address `va` (page-aligned). Zero-copy fix-up a fault supervisor performs before
+/// resuming a faulted child. Returns the VA, or None.
+pub fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
+    let r = unsafe { sys::raw3(sys::MAP_INTO, tid as u64, page_slot as u64, va) };
+    if r == u64::MAX { None } else { Some(r) }
+}
+
+/// The object id behind a capability slot (e.g. an Endpoint id you can send to
+/// with `send`/`recv`). Returns None for slots without a backing object.
+pub fn cap_objid(cap_slot: usize) -> Option<u64> {
+    let r = unsafe { sys::raw3(sys::CAP_OBJID, cap_slot as u64, 0, 0) };
+    if r == u64::MAX { None } else { Some(r) }
+}
+
+/// Destroy the object with `objid` (revokes all caps to it). Returns the number
+/// of capabilities revoked. Used to reclaim untyped-carved objects.
+pub fn obj_destroy(objid: u64) -> u64 {
+    unsafe { sys::raw3(sys::OBJ_DESTROY, objid, 0, 0) }
+}
+
+/// Badge of the sender of the most recently received message. Lets one server
+/// endpoint demultiplex many clients (each client holds a distinctly-badged cap
+/// to the same endpoint).
+pub fn msg_badge() -> u64 {
+    unsafe { sys::raw3(sys::MSG_BADGE, 0, 0, 0) }
+}
+
+/// Cap-kind tags for `cap_find`.
+pub const CAP_ENDPOINT: u64 = 0;
+pub const CAP_SHAREDPAGE: u64 = 1;
+pub const CAP_REGION: u64 = 3;
+pub const CAP_NOTIFICATION: u64 = 4;
+
+/// Rights bits (mirror of the kernel's Rights mask).
+pub const CAP_READ: u8 = 1 << 0;
+pub const CAP_WRITE: u8 = 1 << 1;
+pub const CAP_GRANT: u8 = 1 << 2;
+pub const CAP_SEND: u8 = 1 << 3;
+pub const CAP_RECV: u8 = 1 << 4;
+
+/// Find a capability slot of the given kind tag, optionally matching an object id
+/// (`u64::MAX` = any). Returns the slot, or None.
+pub fn cap_find(tag: u64, id: u64) -> Option<u64> {
+    let r = unsafe { sys::raw3(sys::CAP_FIND, tag, id, 0) };
+    if r == u64::MAX { None } else { Some(r) }
+}
+
+/// Set task `tid`'s scheduling priority (0 = highest). Returns true on success.
+pub fn set_priority(tid: usize, prio: u8) -> bool {
+    (unsafe { sys::raw3(sys::SET_PRIORITY, tid as u64, prio as u64, 0) }) == 0
+}
+
+/// Copy (grant) our capability `src_slot` to task `target` with `rights` bits,
+/// returning the slot in the target's table. Requires the source cap to carry
+/// GRANT (seL4 rule) and rights ⊆ source. Lets a userspace init hand services
+/// the capabilities they need.
+pub fn cap_copy(src_slot: usize, target: usize, rights: u8) -> Option<usize> {
+    let r = unsafe { sys::raw3(sys::CAP_COPY, src_slot as u64, target as u64, rights as u64) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+// ---- Session / RPC abstraction (Genode-style) ----------------------------
+//
+// A `Session` is a typed handle to a service: a pair of endpoints (the service's
+// request endpoint + the client's reply endpoint) plus an RPC helper. Instead of
+// servers and clients hard-coding endpoint numbers and ad-hoc word layouts, they
+// speak through `Session::rpc(op, arg)` / `Server::serve`, which pack an opcode +
+// argument and use the atomic `SYS_CALL` (send + reply-recv in one syscall).
+//
+// This mirrors Genode's Session + RPC design at the level our kernel primitives
+// support: the capability that authorizes the session is the endpoint cap the
+// client holds (granted by init); the Session just wraps it in a typed API.
+
+/// A packed RPC request: opcode in the high 32 bits, argument in the low 32.
+#[inline]
+pub fn pack(op: u32, arg: u32) -> u64 {
+    ((op as u64) << 32) | (arg as u64)
+}
+#[inline]
+pub fn unpack_op(word: u64) -> u32 {
+    (word >> 32) as u32
+}
+#[inline]
+pub fn unpack_arg(word: u64) -> u32 {
+    (word & 0xFFFF_FFFF) as u32
+}
+
+// ---- Fallible-RPC reply encoding (Rust Result over the wire) -------------
+// A reply word = [status: high 8 bits][value: low 56 bits]. status 0 = Ok, N>0 =
+// the Err variant with code N. This is the zero-runtime analogue of Genode's
+// C++ RPC exceptions: typed errors, but just a status byte on the wire.
+
+/// Encode an Ok(value) reply.
+#[inline]
+pub fn reply_ok(value: u64) -> u64 {
+    value & 0x00FF_FFFF_FFFF_FFFF
+}
+/// Encode an Err(code) reply (code 1..=255).
+#[inline]
+pub fn reply_err(code: u8) -> u64 {
+    ((code as u64) << 56)
+}
+/// The status byte of a reply (0 = Ok).
+#[inline]
+pub fn reply_status(reply: u64) -> u8 {
+    (reply >> 56) as u8
+}
+/// The value payload of a reply (ignoring status).
+#[inline]
+pub fn reply_value(reply: u64) -> u64 {
+    reply & 0x00FF_FFFF_FFFF_FFFF
+}
+
+/// Client-side handle to a service session.
+pub struct Session {
+    send_ep: u64,
+    reply_ep: u64,
+}
+
+impl Session {
+    /// Wrap a service endpoint pair (request ep the client sends to, reply ep the
+    /// client receives on). The client must hold SEND on `send_ep` and RECV on
+    /// `reply_ep` (granted by init).
+    pub const fn new(send_ep: u64, reply_ep: u64) -> Session {
+        Session { send_ep, reply_ep }
+    }
+
+    /// Perform one RPC round-trip: send (op, arg), return the reply word.
+    pub fn rpc(&self, op: u32, arg: u32) -> u64 {
+        call(self.send_ep, self.reply_ep, pack(op, arg))
+    }
+
+    /// Multi-word RPC round-trip: word[0]=op, word[1..]=payload words; returns
+    /// the number of reply words written into `out` and copies them. Used for
+    /// arguments/results larger than one 64-bit word (structs > 32 bits, multiple
+    /// values). The reply is a raw word stream (no status byte unless encoded).
+    pub fn rpc_v(&self, op: u32, in_words: &[u64], out: &mut [u64]) -> usize {
+        let mut oc = [0usize; 0];
+        self.rpc_v_caps(op, in_words, &[], out, &mut oc)
+    }
+
+    /// Like `rpc_v` but also carries capabilities: `in_caps` are cap slots the
+    /// caller owns (transferred to the server), and up to one capability returned
+    /// with the reply is written as a slot into `out_caps[0]`. Returns reply word
+    /// count.
+    pub fn rpc_v_caps(
+        &self,
+        op: u32,
+        in_words: &[u64],
+        in_caps: &[usize],
+        out: &mut [u64],
+        out_caps: &mut [usize],
+    ) -> usize {
+        let mut full = [0u64; MSG_WORDS];
+        full[0] = op as u64;
+        let n = in_words.len().min(MSG_WORDS - 1);
+        for i in 0..n {
+            full[1 + i] = in_words[i];
+        }
+        self.callv(&full[..1 + n], in_caps, out, out_caps).unwrap_or(0)
+    }
+
+    /// Transfer a shared page by capability and call: the caller fills a SharedPage
+    /// (created via `create_shared_page`, mapped via `SharedPage::map`) with up to
+    /// a page of data, then this sends (op, len) + the page's cap to the server,
+    /// which maps the SAME frame (zero-copy) and reads `len` bytes. This carries
+    /// arbitrary data larger than one IPC message. Returns the reply word.
+    pub fn call_shared(&self, op: u32, page_slot: usize, len: usize) -> u64 {
+        let mut out = [0u64; 1];
+        let mut inw = [len as u64];
+        let _ = self.rpc_v_caps(op, {
+            inw[0] = len as u64;
+            &inw
+        }, &[page_slot], &mut out, &mut []);
+        out[0]
+    }
+}
+
+/// Implement a generated service `Client` trait for `Session` by forwarding to
+/// `Session::rpc`. Usage (in client code):
+///   `e::impl_client_for_session!(calc_rpc::Client);`
+#[macro_export]
+macro_rules! impl_client_for_session {
+    ($client_trait:path) => {
+        impl $client_trait for $crate::Session {
+            fn rpc(&self, op: u32, arg: u32) -> u64 {
+                $crate::Session::rpc(self, op, arg)
+            }
+            fn rpc_v(&self, op: u32, in_words: &[u64], out: &mut [u64]) -> usize {
+                $crate::Session::rpc_v(self, op, in_words, out)
+            }
+            fn rpc_v_caps(&self, op: u32, in_words: &[u64], in_caps: &[usize], out: &mut [u64], out_caps: &mut [usize]) -> usize {
+                $crate::Session::rpc_v_caps(self, op, in_words, in_caps, out, out_caps)
+            }
+        }
+    };
+}
+
+/// Maximum words per vector RPC (must match the kernel's MSG_WORDS).
+pub const MSG_WORDS: usize = 8;
+
+/// Kernel-side call descriptor for SYS_CALLV. Layout must match src/idt.rs.
+#[repr(C)]
+struct CallDescRaw {
+    send_ep: u64,
+    reply_ep: u64,
+    in_words: u64,
+    in_nwords: u64,
+    in_caps: u64,
+    in_ncaps: u64,
+    out_words: u64,
+    out_nwords: u64,
+    out_caps: u64,
+    out_ncaps: u64,
+}
+
+impl Session {
+    /// Vector Call: send up to `MSG_WORDS` words and up to 4 capability slots,
+    /// receive up to `MSG_WORDS` reply words (+ an optional reply cap). This is
+    /// the multi-word / cap-carrying form of Call used by generated RPC code for
+    /// structs, multiple results, and capability passing.
+    pub fn callv(
+        &self,
+        in_words: &[u64],
+        in_caps: &[usize],
+        out_words: &mut [u64],
+        out_caps: &mut [usize],
+    ) -> Option<usize> {
+        let mut incaps = [0u64; 4];
+        for (i, &c) in in_caps.iter().take(4).enumerate() {
+            incaps[i] = c as u64;
+        }
+        let mut outcaps = [0u64; 1];
+        let d = CallDescRaw {
+            send_ep: self.send_ep,
+            reply_ep: self.reply_ep,
+            in_words: in_words.as_ptr() as u64,
+            in_nwords: in_words.len() as u64,
+            in_caps: incaps.as_ptr() as u64,
+            in_ncaps: in_caps.len() as u64,
+            out_words: out_words.as_mut_ptr() as u64,
+            out_nwords: out_words.len() as u64,
+            out_caps: outcaps.as_mut_ptr() as u64,
+            out_ncaps: out_caps.len().min(1) as u64,
+        };
+        let n = unsafe { sys::raw3(sys::CALLV, &d as *const _ as u64, 0, 0) };
+        if !out_caps.is_empty() && outcaps[0] != 0 {
+            out_caps[0] = outcaps[0] as usize;
+        }
+        Some(n as usize)
+    }
+}
+
+/// Server-side serve loop helper. `req_ep` is the endpoint the server receives
+/// requests on; `reply_ep` is the endpoint it sends replies to. `handler` maps
+/// (op, arg) to a reply word. Runs until `handler` returns `None`.
+pub fn serve<F>(req_ep: u64, reply_ep: u64, mut handler: F) -> !
+where
+    F: FnMut(u32, u32) -> Option<u64>,
+{
+    loop {
+        let req = recv(req_ep);
+        match handler(unpack_op(req), unpack_arg(req)) {
+            Some(rep) => send(reply_ep, rep),
+            None => exit(0),
+        }
+    }
+}
+
+/// Multi-word serve loop: receives up to MSG_WORDS request words (word[0]=opcode),
+/// calls `handler(op, req_words, out_words) -> Option<out_len>`; if Some(n) sends
+/// out_words[..n] back. This is the server side of `rpc_v`.
+pub fn serve_v<F>(req_ep: u64, reply_ep: u64, mut handler: F) -> !
+where
+    F: FnMut(u32, &[u64], &mut [u64]) -> Option<usize>,
+{
+    loop {
+        let mut inw = [0u64; MSG_WORDS];
+        let n = recvv(req_ep, &mut inw);
+        if n == 0 {
+            exit(0);
+        }
+        let op = inw[0] as u32;
+        let mut outw = [0u64; MSG_WORDS];
+        match handler(op, &inw[1..n], &mut outw) {
+            Some(outn) => sendv(reply_ep, &outw[..outn]),
+            None => exit(0),
+        }
+    }
+}
+
+/// Cap-aware mixed serve loop. Like serve_mixed but the handler also receives the
+/// delivered input capability slot (or -1) and can return an output capability
+/// slot (or -1) to transfer back with the reply. `capn(op,words,out,in_cap)->Option<(out_len, out_cap)>`
+/// handles multi-word/cap requests; `narrow` handles single-word ones.
+pub fn serve_caps<FN, FC>(req_ep: u64, reply_ep: u64, mut narrow: FN, mut capn: FC) -> !
+where
+    FN: FnMut(u32, u32) -> Option<u64>,
+    FC: FnMut(u32, &[u64], &mut [u64], i64) -> Option<(usize, i64)>,
+{
+    loop {
+        let mut inw = [0u64; MSG_WORDS];
+        let n = recvv(req_ep, &mut inw);
+        if n == 0 {
+            exit(0);
+        }
+        let in_cap = last_cap_slot();
+        if n == 1 && in_cap < 0 {
+            let w = inw[0];
+            match narrow(unpack_op(w), unpack_arg(w)) {
+                Some(rep) => send(reply_ep, rep),
+                None => exit(0),
+            }
+        } else {
+            let mut outw = [0u64; MSG_WORDS];
+            match capn(inw[0] as u32, &inw[1..n], &mut outw, in_cap) {
+                Some((outn, out_cap)) => {
+                    if out_cap >= 0 {
+                        send_cap_n(reply_ep, &outw[..outn], out_cap as usize);
+                    } else {
+                        sendv(reply_ep, &outw[..outn]);
+                    }
+                }
+                None => exit(0),
+            }
+        }
+    }
+}
+
+/// Send `words` and transfer the capability in `cap_slot` (reply carrying a cap
+/// plus words). Word[0..] are the words; the cap is attached.
+pub fn send_cap_n(ep: u64, words: &[u64], cap_slot: usize) {
+    // SEND_CAPS carries word[0] + caps; for multi-word we send words[0] and the
+    // cap. The count travels in r10 (4th arg).
+    let w = words.first().copied().unwrap_or(0);
+    let slots = [cap_slot as u64];
+    unsafe { sys::raw4(sys::SEND_CAPS, ep, w, slots.as_ptr() as u64, 1) };
+}
+/// Mixed-serve helper: handles both single-word (narrow) and multi-word (wide)
+/// requests. `narrow(op,arg)->Option<u64>` and `wide(op,words,out)->Option<len>`
+/// are the generated `dispatch`/`dispatch_v`. A single-word request's reply is a
+/// single word; a multi-word request's reply is a word stream.
+pub fn serve_mixed<FN, FW>(req_ep: u64, reply_ep: u64, mut narrow: FN, mut wide: FW) -> !
+where
+    FN: FnMut(u32, u32) -> Option<u64>,
+    FW: FnMut(u32, &[u64], &mut [u64]) -> Option<usize>,
+{
+    loop {
+        let mut inw = [0u64; MSG_WORDS];
+        // Receive with a word cap of 1 to get just the opcode+arg for narrow, but
+        // we don't know the size ahead of time. recvv returns up to MSG_WORDS; a
+        // narrow sender put 1 word (op+arg packed), a wide sender put >=2.
+        let n = recvv(req_ep, &mut inw);
+        if n == 0 {
+            exit(0);
+        }
+        // Narrow requests arrive as ONE word: op in high 32, arg in low 32.
+        // Wide requests arrive as >=2 words: word[0]=op, word[1..]=payload.
+        if n == 1 {
+            let w = inw[0];
+            if let Some(rep) = narrow(unpack_op(w), unpack_arg(w)) {
+                send(reply_ep, rep);
+            } else {
+                exit(0);
+            }
+        } else {
+            let mut outw = [0u64; MSG_WORDS];
+            if let Some(outn) = wide(inw[0] as u32, &inw[1..n], &mut outw) {
+                sendv(reply_ep, &outw[..outn]);
+            } else {
+                exit(0);
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust + bare-metal target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-unknown-none
+
+      - name: Build user-space servers (no_std, x86_64-unknown-none)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./build.sh
+          echo "built ELFs:"; ls -la build/*.elf
+
+      - name: Wayland protocol stack unit tests (host)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd wayland && cargo test --verbose

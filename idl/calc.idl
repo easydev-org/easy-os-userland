@@ -1,0 +1,35 @@
+enum Color { Red, Green, Blue }
+
+// Calc service interface (IDL). ONE definition; the generator emits shared Rust
+// (structs, opcodes, arg codecs, Client/Server traits, dispatch, Error enum).
+//
+// Grammar:
+//   struct NAME { f: u8|u16|u32, ... };        // fields pack MSB-first (<=32 bits)
+//   interface NAME {
+//     name(p: u8|u16|u32|Struct, ...) -> u8|u16|u32|u64|Struct [throws E1, E2];
+//     stop;
+//   }
+// `throws` -> Result<T, Error> on both sides; wire reply carries a status byte.
+
+struct Point {
+    x: u16,
+    y: u16,
+}
+
+struct Seg {
+    a: Point,
+    b: Point,
+}
+
+interface calc {
+    add(a: u16, b: u16) -> u32;
+    mul(a: u16, b: u16) -> u32;
+    div(a: u16, b: u16) -> u16 throws DivByZero;
+    norm(p: Point) -> u32;              // struct param (32 bits, fits one word)
+    make(x: u16, y: u16) -> Point;      // struct return
+    next_color(c: Color) -> Color;      // enum param + return
+    count_bytes(data: buffer) -> u32;   // variable-length buffer param
+    seg_len2(s: Seg) -> u32;            // nested struct (Seg contains Points)
+    dist2(p: Point, q: Point) -> u32;   // WIDE
+    stop;
+}

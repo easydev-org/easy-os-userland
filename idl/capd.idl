@@ -1,0 +1,7 @@
+// capd: demonstrates capability as BOTH an RPC parameter and return value.
+interface capd {
+    ping(x: u16) -> u32;
+    getcap(id: u8) -> cap;
+    usecap(c: cap, x: u16) -> u32;   // cap as a parameter
+    stop;
+}
