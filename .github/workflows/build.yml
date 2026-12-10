@@ -27,3 +27,9 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cd wayland && cargo test --verbose
+
+      - name: Verify the compositor core runs on Linux (PPM render)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd wayland && cargo run --example linux_compositor -- /tmp/out.ppm
+          test -s /tmp/out.ppm && echo "PPM written: $(stat -c%s /tmp/out.ppm) bytes"
