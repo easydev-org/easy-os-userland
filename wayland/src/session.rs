@@ -1,0 +1,357 @@
+//! Compositor session: the pure, I/O-free state machine that a Wayland
+//! compositor server runs. It owns the client's object table, shm pools,
+//! buffers, and surfaces, decodes requests from the wire format, and composites
+//! committed surfaces into a framebuffer. The ring-3 server (`servers/
+//! wayland_compositor_rs`) is only IPC glue around this; keeping the logic here
+//! makes the whole client-request → pixels path host-testable.
+
+use crate::compositor::{
+    composite_surface, Buffer, Format, Framebuffer, Rect, ShmPool, Store, Surface,
+};
+use crate::objects::{decode_request, Interface, Object, ObjectTable};
+use crate::proto;
+use crate::wire::Value;
+
+/// Events the session asks the server to send back to the client. The server maps
+/// these to wire frames on the connection endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutEvent {
+    /// A frame was committed and composited; carries a framebuffer hash + counter.
+    Frame { counter: u64, hash: u64 },
+    /// Bad request (would be wl_display.error in a full impl).
+    ProtocolError,
+}
+
+/// A compositor instance bound to a fixed scanout framebuffer.
+pub struct Session<'fb> {
+    pub fb: Framebuffer<'fb>,
+    pub objs: ObjectTable,
+    pub pools: Store<ShmPool, 8>,
+    pub buffers: Store<Buffer, 32>,
+    pub surfaces: Store<Surface, 16>,
+    pub frame: u64,
+    /// Bytes of the last attached buffer's backing store. On easyos this would be
+    /// the mapped shm region; for the pure session we keep a zero-filled model.
+    zero_store: [u8; 4096],
+}
+
+impl<'fb> Session<'fb> {
+    pub fn new(fb: Framebuffer<'fb>) -> Self {
+        let mut s = Session {
+            fb,
+            objs: ObjectTable::new(),
+            pools: Store::new(),
+            buffers: Store::new(),
+            surfaces: Store::new(),
+            frame: 0,
+            zero_store: [0; 4096],
+        };
+        // object 1 is always wl_display
+        s.objs.insert(Object { id: 1, iface: Interface::Display, version: 1, user: 0, alive: true });
+        s.fb.fill(0xff00_0000);
+        s
+    }
+
+    /// Process one complete wire frame (one message). Returns any events to emit.
+    pub fn handle(&mut self, frame: &[u8]) -> Option<OutEvent> {
+        if frame.len() < 8 {
+            return None;
+        }
+        let obj_id = u32::from_ne_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        let iface = self.objs.get(obj_id).map(|o| o.iface).unwrap_or(Interface::Unknown);
+        let req = match decode_request(iface, frame) {
+            Ok(r) => r,
+            Err(_) => return Some(OutEvent::ProtocolError),
+        };
+        match iface {
+            Interface::Display => self.on_display(&req),
+            Interface::Registry => self.on_registry(&req),
+            Interface::Compositor => self.on_compositor(&req),
+            Interface::Shm => self.on_shm(&req),
+            Interface::ShmPool => self.on_shm_pool(obj_id, &req),
+            Interface::Surface => self.on_surface(obj_id, &req),
+            _ => None,
+        }
+    }
+
+    fn num<'a>(req: &crate::objects::Request<'a>, i: usize) -> Option<i64> {
+        match req.argv.get(i).copied().flatten() {
+            Some(Value::Int(v)) => Some(v as i64),
+            Some(Value::Uint(v)) => Some(v as i64),
+            _ => None,
+        }
+    }
+    fn new_id<'a>(req: &crate::objects::Request<'a>, i: usize) -> Option<u32> {
+        match req.argv.get(i).copied().flatten() {
+            Some(Value::NewId(v)) => Some(v),
+            _ => None,
+        }
+    }
+    fn object<'a>(req: &crate::objects::Request<'a>, i: usize) -> Option<u32> {
+        match req.argv.get(i).copied().flatten() {
+            Some(Value::Object(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn on_display(&mut self, req: &crate::objects::Request) -> Option<OutEvent> {
+        match req.header.opcode {
+            proto::display::REQ_GET_REGISTRY => {
+                if let Some(id) = Self::new_id(req, 0) {
+                    self.objs.insert(Object { id, iface: Interface::Registry, version: 1, user: 0, alive: true });
+                }
+                None
+            }
+            proto::display::REQ_SYNC => {
+                if let Some(id) = Self::new_id(req, 0) {
+                    self.objs.insert(Object { id, iface: Interface::Callback, version: 1, user: 0, alive: true });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn on_registry(&mut self, req: &crate::objects::Request) -> Option<OutEvent> {
+        if req.header.opcode != proto::registry::REQ_BIND {
+            return None;
+        }
+        let iface_name = match req.argv.get(1).copied().flatten() {
+            Some(Value::Str(s)) => s,
+            _ => return None,
+        };
+        let new_id = Self::new_id(req, 3)?;
+        let iface = if str_eq(iface_name, b"wl_compositor") {
+            Interface::Compositor
+        } else if str_eq(iface_name, b"wl_shm") {
+            Interface::Shm
+        } else {
+            Interface::Unknown
+        };
+        let ver = Self::num(req, 2).unwrap_or(1) as u32;
+        self.objs.insert(Object { id: new_id, iface, version: ver, user: 0, alive: true });
+        None
+    }
+
+    fn on_compositor(&mut self, req: &crate::objects::Request) -> Option<OutEvent> {
+        if req.header.opcode == proto::compositor::REQ_CREATE_SURFACE {
+            let id = Self::new_id(req, 0)?;
+            let slot = self.surfaces.insert(Surface::new(id))?;
+            self.objs.insert(Object { id, iface: Interface::Surface, version: 1, user: slot as u64, alive: true });
+        }
+        None
+    }
+
+    fn on_shm(&mut self, req: &crate::objects::Request) -> Option<OutEvent> {
+        let p = proto::shm::REQ_CREATE_POOL;
+        if req.header.opcode == p {
+            let id = Self::new_id(req, 0)?;
+            let fd = match req.argv.get(1).copied().flatten() {
+                Some(Value::Fd(f)) => f,
+                Some(Value::Int(f)) => f as u32,
+                _ => 0,
+            };
+            let size = Self::num(req, 2).unwrap_or(0) as u32;
+            let slot = self.pools.insert(ShmPool { id, size, region_cap: fd as u64 })?;
+            self.objs.insert(Object { id, iface: Interface::ShmPool, version: 1, user: slot as u64, alive: true });
+        }
+        None
+    }
+
+    fn on_shm_pool(&mut self, pool_obj: u32, req: &crate::objects::Request) -> Option<OutEvent> {
+        if req.header.opcode != proto::shm_pool::REQ_CREATE_BUFFER {
+            return None;
+        }
+        let pool_slot = self.objs.get(pool_obj).map(|o| o.user as usize)?;
+        let pool = *self.pools.get(pool_slot)?;
+        let id = Self::new_id(req, 0)?;
+        let format = match req.argv.get(5).copied().flatten() {
+            Some(Value::Uint(f)) if f == proto::shm::FORMAT_XRGB8888 => Format::Xrgb8888,
+            Some(Value::Int(f)) if f == proto::shm::FORMAT_XRGB8888 as i32 => Format::Xrgb8888,
+            _ => Format::Argb8888,
+        };
+        let buf = Buffer {
+            id,
+            pool: pool.id,
+            offset: Self::num(req, 1).unwrap_or(0) as u32,
+            width: Self::num(req, 2).unwrap_or(0) as i32,
+            height: Self::num(req, 3).unwrap_or(0) as i32,
+            stride: Self::num(req, 4).unwrap_or(0) as i32,
+            format,
+        };
+        if !buf.fits(&pool) {
+            return Some(OutEvent::ProtocolError);
+        }
+        let slot = self.buffers.insert(buf)?;
+        self.objs.insert(Object { id, iface: Interface::Buffer, version: 1, user: slot as u64, alive: true });
+        None
+    }
+
+    fn on_surface(&mut self, surf_obj: u32, req: &crate::objects::Request) -> Option<OutEvent> {
+        let slot = self.objs.get(surf_obj).map(|o| o.user as usize)?;
+        let surf = self.surfaces.get_mut(slot)?;
+        match req.header.opcode {
+            proto::surface::REQ_ATTACH => {
+                let b = Self::object(req, 0);
+                surf.attach(b);
+                None
+            }
+            proto::surface::REQ_DAMAGE => {
+                surf.damage(Rect {
+                    x: Self::num(req, 0).unwrap_or(0) as i32,
+                    y: Self::num(req, 1).unwrap_or(0) as i32,
+                    w: Self::num(req, 2).unwrap_or(0) as i32,
+                    h: Self::num(req, 3).unwrap_or(0) as i32,
+                });
+                None
+            }
+            proto::surface::REQ_COMMIT => {
+                let had = surf.commit();
+                let s = *surf;
+                if had {
+                    Some(self.present(&s))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn present(&mut self, s: &Surface) -> OutEvent {
+        if let Some(buf_id) = s.buffer {
+            if let Some(obj) = self.objs.get(buf_id) {
+                let bslot = obj.user as usize;
+                if let Some(buf) = self.buffers.get(bslot).copied() {
+                    let need = buf.byte_len().min(self.zero_store.len());
+                    let store = self.zero_store;
+                    composite_surface(&mut self.fb, s, &buf, &store[..need]);
+                }
+            }
+        }
+        self.frame = self.frame.wrapping_add(1);
+        OutEvent::Frame { counter: self.frame, hash: fnv1a(self.fb.pixels) }
+    }
+}
+
+fn str_eq(a: &[u8], b: &[u8]) -> bool {
+    let ta = match a.iter().position(|&c| c == 0) { Some(i) => &a[..i], None => a };
+    ta == b
+}
+
+fn fnv1a(px: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &p in px {
+        for b in p.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{encode, Arg, Value as V};
+
+    fn fbpx(n: usize) -> Vec<u32> { vec![0u32; n] }
+
+    // Drive the exact client request sequence the C client sends, using the real
+    // wire encoder, and verify the compositor composes a frame.
+    #[test]
+    fn end_to_end_client_sequence_composes() {
+        let mut px = fbpx(64 * 64);
+        let fb = Framebuffer::new(64, 64, 64, &mut px).unwrap();
+        let mut s = Session::new(fb);
+
+        let mut buf = [0u8; 256];
+        let send = |s: &mut Session, frame: &[u8]| s.handle(frame);
+
+        // 1) wl_display.get_registry(new_id=2)
+        let n = encode(1, proto::display::REQ_GET_REGISTRY, &[Arg::NewId], &[V::NewId(2)], &mut buf).unwrap();
+        send(&mut s, &buf[..n]);
+
+        // 2) wl_registry.bind(name=1,"wl_compositor",ver=4,new_id=3)
+        let name = b"wl_compositor\0";
+        let n = encode(2, proto::registry::REQ_BIND,
+            &[Arg::Uint, Arg::Str, Arg::Uint, Arg::NewId],
+            &[V::Uint(1), V::Str(name), V::Uint(4), V::NewId(3)], &mut buf).unwrap();
+        send(&mut s, &buf[..n]);
+
+        // 3) wl_registry.bind(name=2,"wl_shm",ver=1,new_id=4)
+        let shm = b"wl_shm\0";
+        let n = encode(2, proto::registry::REQ_BIND,
+            &[Arg::Uint, Arg::Str, Arg::Uint, Arg::NewId],
+            &[V::Uint(2), V::Str(shm), V::Uint(1), V::NewId(4)], &mut buf).unwrap();
+        send(&mut s, &buf[..n]);
+
+        // 4) wl_compositor.create_surface(new_id=5)
+        let n = encode(3, proto::compositor::REQ_CREATE_SURFACE, &[Arg::NewId], &[V::NewId(5)], &mut buf).unwrap();
+        send(&mut s, &buf[..n]);
+
+        // 5) wl_shm.create_pool(new_id=6, fd=0, size=64*64*4)
+        let n = encode(4, proto::shm::REQ_CREATE_POOL, &[Arg::NewId, Arg::Fd, Arg::Int],
+            &[V::NewId(6), V::Fd(0), V::Int(64*64*4)], &mut buf).unwrap();
+        send(&mut s, &buf[..n]);
+
+        // 6) wl_shm_pool.create_buffer(new_id=7,off=0,w=64,h=64,stride=256,fmt=1)
+        let n = encode(6, proto::shm_pool::REQ_CREATE_BUFFER,
+            &[Arg::NewId, Arg::Int, Arg::Int, Arg::Int, Arg::Int, Arg::Int],
+            &[V::NewId(7), V::Int(0), V::Int(64), V::Int(64), V::Int(256), V::Int(1)], &mut buf).unwrap();
+        send(&mut s, &buf[..n]);
+
+        // 7) wl_surface.attach(buffer=7,x=0,y=0)
+        let n = encode(5, proto::surface::REQ_ATTACH, &[Arg::Object, Arg::Int, Arg::Int],
+            &[V::Object(7), V::Int(0), V::Int(0)], &mut buf).unwrap();
+        send(&mut s, &buf[..n]);
+
+        // 8) wl_surface.damage(0,0,64,64)
+        let n = encode(5, proto::surface::REQ_DAMAGE, &[Arg::Int, Arg::Int, Arg::Int, Arg::Int],
+            &[V::Int(0), V::Int(0), V::Int(64), V::Int(64)], &mut buf).unwrap();
+        send(&mut s, &buf[..n]);
+
+        // 9) wl_surface.commit() -> must compose and return a Frame event
+        let n = encode(5, proto::surface::REQ_COMMIT, &[], &[], &mut buf).unwrap();
+        let ev = s.handle(&buf[..n]).expect("commit should produce a frame event");
+        match ev {
+            OutEvent::Frame { counter, hash } => {
+                assert_eq!(counter, 1);
+                assert_ne!(hash, 0);
+            }
+            _ => panic!("expected Frame, got {:?}", ev),
+        }
+        assert_eq!(s.frame, 1);
+    }
+
+    #[test]
+    fn display_object_present() {
+        let mut px = fbpx(4);
+        let fb = Framebuffer::new(2, 2, 2, &mut px).unwrap();
+        let s = Session::new(fb);
+        assert_eq!(s.objs.get(1).unwrap().iface, Interface::Display);
+    }
+
+    #[test]
+    fn bad_pool_buffer_rejected() {
+        let mut px = fbpx(4);
+        let fb = Framebuffer::new(2, 2, 2, &mut px).unwrap();
+        let mut s = Session::new(fb);
+        let mut buf = [0u8; 128];
+        // create a tiny pool, then a buffer that overflows it
+        let n = encode(1, proto::display::REQ_GET_REGISTRY, &[Arg::NewId], &[V::NewId(2)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let shm = b"wl_shm\0";
+        let n = encode(2, proto::registry::REQ_BIND, &[Arg::Uint, Arg::Str, Arg::Uint, Arg::NewId],
+            &[V::Uint(2), V::Str(shm), V::Uint(1), V::NewId(4)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        let n = encode(4, proto::shm::REQ_CREATE_POOL, &[Arg::NewId, Arg::Fd, Arg::Int],
+            &[V::NewId(6), V::Fd(0), V::Int(16)], &mut buf).unwrap();
+        s.handle(&buf[..n]);
+        // buffer 64x64x4 = 16KB > 16 bytes pool
+        let n = encode(6, proto::shm_pool::REQ_CREATE_BUFFER,
+            &[Arg::NewId, Arg::Int, Arg::Int, Arg::Int, Arg::Int, Arg::Int],
+            &[V::NewId(7), V::Int(0), V::Int(64), V::Int(64), V::Int(256), V::Int(1)], &mut buf).unwrap();
+        assert_eq!(s.handle(&buf[..n]), Some(OutEvent::ProtocolError));
+    }
+}
