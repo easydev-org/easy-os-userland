@@ -40,6 +40,25 @@ pub struct Window {
     pub fullscreen: bool,
 }
 
+/// A transient popup (menu/dropdown) attached to a parent surface.
+#[derive(Clone, Copy, Debug)]
+pub struct Popup {
+    pub id: u32,
+    pub surface: u32,     // its wl_surface
+    pub parent: u32,      // parent wl_surface
+    pub x: i32,           // offset within parent client area
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub mapped: bool,
+}
+
+impl Popup {
+    fn new(id: u32, surface: u32, parent: u32) -> Self {
+        Popup { id, surface, parent, x: 0, y: 0, width: 0, height: 0, mapped: false }
+    }
+}
+
 impl Window {
     fn new(id: u32, surface: u32) -> Self {
         Window { id, surface, x: 0, y: 0, width: 0, height: 0,
@@ -58,6 +77,7 @@ pub struct Session<'fb> {
     pub buffers: Store<Buffer, 32>,
     pub surfaces: Store<Surface, 16>,
     pub windows: Store<Window, 16>,
+    pub popups: Store<Popup, 16>,
     pub frame: u64,
     /// Input state: pointer position (fixed point 24.8) and last button/key.
     pub pointer_x: i32,
@@ -81,6 +101,7 @@ impl<'fb> Session<'fb> {
             buffers: Store::new(),
             surfaces: Store::new(),
             windows: Store::new(),
+            popups: Store::new(),
             frame: 0,
             pointer_x: 0,
             pointer_y: 0,
@@ -228,6 +249,17 @@ impl<'fb> Session<'fb> {
                 // An initial configure would be sent to the client; we mark the
                 // window pending-map until the surface commits.
             }
+            proto::xdg_surface::REQ_GET_POPUP => {
+                // get_popup(new_id, parent_xdg_surface, positioner)
+                let id = Self::new_id(req, 0)?;
+                let parent_xdg = Self::object(req, 1);
+                // parent wl_surface id = the parent xdg_surface's bound surface
+                let parent_surf = parent_xdg
+                    .and_then(|p| self.objs.get(p).map(|o| o.user as u32))
+                    .unwrap_or(0);
+                let slot = self.popups.insert(Popup::new(id, surf_id, parent_surf))?;
+                self.objs.insert(Object { id, iface: Interface::XdgPopup, version: 1, user: slot as u64, alive: true });
+            }
             // set_window_geometry / ack_configure / destroy: no-op for the model
             _ => {}
         }
@@ -339,6 +371,7 @@ impl<'fb> Session<'fb> {
                 let s = *self.surfaces.get(slot)?;
                 if had {
                     self.place_window_for_surface(surf_obj, &s);
+                    self.place_popup_for_surface(surf_obj, &s);
                     Some(self.present(&s))
                 } else {
                     None
@@ -387,6 +420,55 @@ impl<'fb> Session<'fb> {
         }
     }
 
+    /// Map a popup whose surface just committed: position it within its parent
+    /// window's client rectangle (parent's tile box) at the popup's offset.
+    fn place_popup_for_surface(&mut self, surf_obj: u32, s: &Surface) {
+        let (bw, bh) = match s.buffer {
+            Some(bid) => match self.objs.get(bid).and_then(|o| self.buffers.get(o.user as usize)) {
+                Some(b) if b.width > 0 && b.height > 0 => (b.width, b.height),
+                _ => (0, 0),
+            },
+            None => (0, 0),
+        };
+        for slot in 0..16 {
+            let pop = match self.popups.get(slot) { Some(p) if p.surface == surf_obj => *p, _ => continue };
+            // find the parent window's tile box to place the popup on screen
+            let (px, py, pw, ph) = self.window_screen_rect(pop.parent);
+            if let Some(p) = self.popups.get_mut(slot) {
+                p.width = bw;
+                p.height = bh;
+                // popup offset relative to parent client; center a bit if unset
+                let ox = if pop.x == 0 { (pw - bw) / 2 } else { pop.x };
+                let oy = if pop.y == 0 { 24 } else { pop.y };
+                p.x = px + ox;
+                p.y = py + oy;
+                p.mapped = true;
+                let _ = ph;
+            }
+        }
+    }
+
+    /// Screen rectangle (x,y,w,h) of the tiled window whose surface == `surf`.
+    fn window_screen_rect(&self, surf: u32) -> (i32, i32, i32, i32) {
+        let screen = crate::compositor::Rect { x: 0, y: 0, w: self.fb.width, h: self.fb.height };
+        let mut ids: [(u32, u32); 16] = [(0, 0); 16];
+        let mut n = 0usize;
+        for slot in 0..16 {
+            if let Some(w) = self.windows.get(slot) {
+                if w.mapped && n < 16 { ids[n] = (w.id, w.surface); n += 1; }
+            }
+        }
+        let boxes = crate::desktop::tile(n, screen);
+        for i in 0..n {
+            if ids[i].1 == surf {
+                if let Some(b) = boxes[i] {
+                    return (b.client.x, b.client.y, b.client.w, b.client.h);
+                }
+            }
+        }
+        (0, 0, 0, 0)
+    }
+
     /// Fill the internal source store with a deterministic XRGB8888 gradient (a
     /// stand-in for a client's wl_shm buffer contents). Demonstrates the full
     /// pixel path: this content is composited into the scanout framebuffer.
@@ -427,6 +509,41 @@ impl<'fb> Session<'fb> {
     pub fn keyboard_key(&mut self, keycode: u32, pressed: bool) {
         self.last_key = if pressed { keycode } else { 0 };
     }
+    /// Handle a pointer click at fixed-point (24.8) coords: hit-test topmost popup
+    /// then window, focus the window it lands in, and report what was hit.
+    /// Returns Some(window-or-popup id) if a window/popup was clicked.
+    pub fn pointer_click(&mut self, x_fixed: i32, y_fixed: i32) -> Option<u32> {
+        let x = x_fixed >> 8;
+        let y = y_fixed >> 8;
+        self.pointer_x = x_fixed;
+        self.pointer_y = y_fixed;
+        // popups first (they're on top)
+        for slot in 0..16 {
+            let pop = match self.popups.get(slot) { Some(p) if p.mapped => *p, _ => continue };
+            if x >= pop.x && y >= pop.y && x < pop.x + pop.width + 4 && y < pop.y + pop.height + 4 {
+                return Some(pop.id);
+            }
+        }
+        // windows: hit-test against the tiled layout
+        let screen = crate::compositor::Rect { x: 0, y: 0, w: self.fb.width, h: self.fb.height };
+        let mut ids: [(u32, u32); 16] = [(0, 0); 16];
+        let mut n = 0usize;
+        for slot in 0..16 {
+            if let Some(w) = self.windows.get(slot) {
+                if w.mapped && n < 16 { ids[n] = (w.id, w.surface); n += 1; }
+            }
+        }
+        let boxes = crate::desktop::tile(n, screen);
+        for i in 0..n {
+            if let Some(b) = boxes[i] {
+                if x >= b.frame.x && y >= b.frame.y && x < b.frame.x + b.frame.w && y < b.frame.y + b.frame.h {
+                    return Some(ids[i].0);
+                }
+            }
+        }
+        None
+    }
+
     /// Whether a wl_pointer has been created (a client subscribed to pointer input).
     pub fn has_pointer(&self) -> bool { self.objs_has_iface(Interface::Pointer) }
     /// Whether a wl_keyboard has been created.
@@ -440,23 +557,87 @@ impl<'fb> Session<'fb> {
         false
     }
 
-    fn present(&mut self, s: &Surface) -> OutEvent {
-        if let Some(buf_id) = s.buffer {
-            if let Some(obj) = self.objs.get(buf_id) {
-                let bslot = obj.user as usize;
-                if let Some(buf) = self.buffers.get(bslot).copied() {
-                    let need = buf.byte_len();
-                    let src: &[u8] = match self.ext_store {
-                        Some((bytes, bid)) if bid == buf.id as usize => {
-                            if bytes.len() >= need { &bytes[..need] } else { &self.zero_store[..need.min(self.zero_store.len())] }
-                        }
-                        _ => &self.zero_store[..need.min(self.zero_store.len())],
-                    };
-                    #[cfg(feature = "dbgprint")] {}
-                    composite_surface(&mut self.fb, s, &buf, src);
+    fn present(&mut self, _s: &Surface) -> OutEvent {
+        // Full desktop render: background + tiled, decorated windows with each
+        // toplevel's client pixels blitted in. This is the compositor's composite
+        // pass (labwc-style layout, our own renderer).
+        use crate::desktop;
+        let screen = crate::compositor::Rect { x: 0, y: 0, w: self.fb.width, h: self.fb.height };
+        desktop::draw_background(&mut self.fb);
+
+        // Collect mapped windows (toplevel id -> surface id).
+        let mut mapped: [(u32, u32); 16] = [(0, 0); 16];
+        let mut n = 0usize;
+        for slot in 0..16 {
+            if let Some(w) = self.windows.get(slot) {
+                if w.mapped && n < 16 {
+                    mapped[n] = (w.id, w.surface);
+                    n += 1;
                 }
             }
         }
+        let boxes = desktop::tile(n, screen);
+        for i in 0..n {
+            let (win_id, surf_id) = mapped[i];
+            let wb = match boxes[i] {
+                Some(b) => b,
+                None => continue,
+            };
+            // focus = the most recently committed window (last in tile order here)
+            let mut wb = wb;
+            wb.focused = i == n - 1;
+            desktop::draw_decorations(&mut self.fb, &wb);
+            // blit this window's client buffer if any
+            if let Some(sobj) = self.objs.get(surf_id) {
+                let sslot = sobj.user as usize;
+                if let Some(surf) = self.surfaces.get(sslot).copied() {
+                    if let Some(buf_id) = surf.buffer {
+                        if let Some(bobj) = self.objs.get(buf_id) {
+                            let bslot = bobj.user as usize;
+                            if let Some(buf) = self.buffers.get(bslot).copied() {
+                                let need = buf.byte_len();
+                                let src: &[u8] = match self.ext_store {
+                                    Some((bytes, bid)) if bid == buf.id as usize && bytes.len() >= need => &bytes[..need],
+                                    _ => &self.zero_store[..need.min(self.zero_store.len())],
+                                };
+                                if src.len() >= need {
+                                    desktop::blit_client(&mut self.fb, wb.client, src, buf.width, buf.height, buf.stride);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = win_id;
+        }
+
+        // Draw popups on top of everything (menus/dropdowns/tooltips).
+        for slot in 0..16 {
+            let pop = match self.popups.get(slot) { Some(p) if p.mapped => *p, _ => continue };
+            let frame = crate::compositor::Rect { x: pop.x, y: pop.y, w: pop.width + 4, h: pop.height + 4 };
+            // drop-shadow-ish border
+            desktop::fill_rect(&mut self.fb, frame, 0xff0a0d12);
+            let client = crate::compositor::Rect { x: pop.x + 2, y: pop.y + 2, w: pop.width, h: pop.height };
+            if let Some(sobj) = self.objs.get(pop.surface) {
+                if let Some(surf) = self.surfaces.get(sobj.user as usize).copied() {
+                    if let Some(buf_id) = surf.buffer {
+                        if let Some(bobj) = self.objs.get(buf_id) {
+                            if let Some(buf) = self.buffers.get(bobj.user as usize).copied() {
+                                let need = buf.byte_len();
+                                let src: &[u8] = match self.ext_store {
+                                    Some((bytes, bid)) if bid == buf.id as usize && bytes.len() >= need => &bytes[..need],
+                                    _ => &self.zero_store[..need.min(self.zero_store.len())],
+                                };
+                                if src.len() >= need {
+                                    desktop::blit_client(&mut self.fb, client, src, buf.width, buf.height, buf.stride);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         self.frame = self.frame.wrapping_add(1);
         OutEvent::Frame { counter: self.frame, hash: fnv1a(self.fb.pixels) }
     }
@@ -591,6 +772,50 @@ mod tests {
         assert_eq!(s.last_button, 0x110);
         s.keyboard_key(30, true); // KEY_A
         assert_eq!(s.last_key, 30);
+    }
+
+    #[test]
+    fn popup_and_pointer_hittest() {
+        let mut px = fbpx(128 * 128);
+        let fb = Framebuffer::new(128, 128, 128, &mut px).unwrap();
+        let mut s = Session::new(fb);
+        let mut buf = [0u8; 256];
+        // display.get_registry(2)
+        let n = encode(1, proto::display::REQ_GET_REGISTRY, &[Arg::NewId], &[V::NewId(2)], &mut buf).unwrap(); s.handle(&buf[..n]);
+        // bind compositor(3), shm(4), xdg_wm_base(5)
+        let comp=b"wl_compositor\0";
+        let n=encode(2,proto::registry::REQ_BIND,&[Arg::Uint,Arg::Str,Arg::Uint,Arg::NewId],&[V::Uint(1),V::Str(comp),V::Uint(4),V::NewId(3)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let shm=b"wl_shm\0";
+        let n=encode(2,proto::registry::REQ_BIND,&[Arg::Uint,Arg::Str,Arg::Uint,Arg::NewId],&[V::Uint(2),V::Str(shm),V::Uint(1),V::NewId(4)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let wm=b"xdg_wm_base\0";
+        let n=encode(2,proto::registry::REQ_BIND,&[Arg::Uint,Arg::Str,Arg::Uint,Arg::NewId],&[V::Uint(5),V::Str(wm),V::Uint(5),V::NewId(5)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        // surface(6), xdg_surface(7), toplevel(8)
+        let n=encode(3,proto::compositor::REQ_CREATE_SURFACE,&[Arg::NewId],&[V::NewId(6)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(5,proto::xdg_wm_base::REQ_GET_XDG_SURFACE,&[Arg::NewId,Arg::Object],&[V::NewId(7),V::Object(6)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(7,proto::xdg_surface::REQ_GET_TOPLEVEL,&[Arg::NewId],&[V::NewId(8)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        // pool(10)+buffer(9) 64x64, attach, commit -> window mapped
+        let n=encode(4,proto::shm::REQ_CREATE_POOL,&[Arg::NewId,Arg::Fd,Arg::Int],&[V::NewId(10),V::Fd(0),V::Int(64*64*4)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(10,proto::shm_pool::REQ_CREATE_BUFFER,&[Arg::NewId,Arg::Int,Arg::Int,Arg::Int,Arg::Int,Arg::Int],&[V::NewId(9),V::Int(0),V::Int(64),V::Int(64),V::Int(256),V::Int(1)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(6,proto::surface::REQ_ATTACH,&[Arg::Object,Arg::Int,Arg::Int],&[V::Object(9),V::Int(0),V::Int(0)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(6,proto::surface::REQ_COMMIT,&[],&[],&mut buf).unwrap(); assert!(s.handle(&buf[..n]).is_some());
+
+        // click in the middle of the (single, full-screen) window -> hits window 8
+        let hit = s.pointer_click(50 << 8, 50 << 8);
+        assert_eq!(hit, Some(8), "click inside window should hit the toplevel id");
+
+        // create a popup: surface(11), xdg_surface(12), popup(13) parent xdg_surface(7)
+        let n=encode(3,proto::compositor::REQ_CREATE_SURFACE,&[Arg::NewId],&[V::NewId(11)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(5,proto::xdg_wm_base::REQ_GET_XDG_SURFACE,&[Arg::NewId,Arg::Object],&[V::NewId(12),V::Object(11)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(12,proto::xdg_surface::REQ_GET_POPUP,&[Arg::NewId,Arg::Object,Arg::Object],&[V::NewId(13),V::Object(7),V::Object(0)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        // buffer(14) 40x20 for the popup, attach, commit
+        let n=encode(10,proto::shm_pool::REQ_CREATE_BUFFER,&[Arg::NewId,Arg::Int,Arg::Int,Arg::Int,Arg::Int,Arg::Int],&[V::NewId(14),V::Int(0),V::Int(40),V::Int(20),V::Int(160),V::Int(1)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(11,proto::surface::REQ_ATTACH,&[Arg::Object,Arg::Int,Arg::Int],&[V::Object(14),V::Int(0),V::Int(0)],&mut buf).unwrap(); s.handle(&buf[..n]);
+        let n=encode(11,proto::surface::REQ_COMMIT,&[],&[],&mut buf).unwrap(); s.handle(&buf[..n]);
+        // popup should be mapped somewhere; clicking it should return the popup id 13
+        let pop = (0..16).filter_map(|i| s.popups.get(i).copied()).find(|p| p.id==13).expect("popup exists");
+        assert!(pop.mapped, "popup should be mapped after commit");
+        let ph = s.pointer_click((pop.x + 5) << 8, (pop.y + 5) << 8);
+        assert_eq!(ph, Some(13), "click inside popup hits popup id");
     }
 
     #[test]

@@ -197,6 +197,7 @@ pub mod xdg_surface {
     pub const EVT_CONFIGURE: u16 = 0;
     pub const EVT_CLOSE: u16 = 1;
     pub const GET_TOPLEVEL_ARGS: &[Arg] = &[Arg::NewId];
+    pub const GET_POPUP_ARGS: &[Arg] = &[Arg::NewId, Arg::Object, Arg::Object];
     pub const SET_WINDOW_GEOMETRY_ARGS: &[Arg] = &[Arg::Int, Arg::Int, Arg::Int, Arg::Int];
     pub const ACK_CONFIGURE_ARGS: &[Arg] = &[Arg::Uint];
     pub const EVT_CONFIGURE_ARGS: &[Arg] = &[Arg::Uint];
@@ -224,6 +225,19 @@ pub mod xdg_toplevel {
     pub const SET_APP_ID_ARGS: &[Arg] = &[Arg::Str];
     pub const SET_SIZE_ARGS: &[Arg] = &[Arg::Int, Arg::Int];
     pub const NO_ARGS: &[Arg] = &[];
+}
+
+// ---------- xdg_popup ----------
+pub mod xdg_popup {
+    use super::Arg;
+    pub const REQ_DESTROY: u16 = 0;
+    pub const REQ_GRAB: u16 = 1;
+    pub const REQ_REPOSITION: u16 = 3;
+    // events
+    pub const EVT_CONFIGURE: u16 = 0;
+    pub const EVT_POPUP_DONE: u16 = 1;
+    pub const EVT_REPOSITIONED: u16 = 2;
+    pub const GRAB_ARGS: &[Arg] = &[Arg::Object, Arg::Uint];
 }
 
 /// The global interface names a compositor advertises, with their version.

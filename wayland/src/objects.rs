@@ -29,6 +29,7 @@ pub enum Interface {
     XdgPositioner,
     XdgSurface,
     XdgToplevel,
+    XdgPopup,
     /// A client-side object we don't yet model (e.g. xdg_*); requests to it are
     /// ignored rather than fatal so a newer client can still connect.
     Unknown,
@@ -127,6 +128,7 @@ pub fn request_schema(iface: Interface, opcode: u16) -> Option<&'static [Arg]> {
         (Interface::XdgWmBase, crate::proto::xdg_wm_base::REQ_CREATE_POSITIONER) => &[Arg::NewId],
         (Interface::XdgWmBase, crate::proto::xdg_wm_base::REQ_DESTROY) => &[],
         (Interface::XdgSurface, crate::proto::xdg_surface::REQ_GET_TOPLEVEL) => crate::proto::xdg_surface::GET_TOPLEVEL_ARGS,
+        (Interface::XdgSurface, crate::proto::xdg_surface::REQ_GET_POPUP) => crate::proto::xdg_surface::GET_POPUP_ARGS,
         (Interface::XdgSurface, crate::proto::xdg_surface::REQ_SET_WINDOW_GEOMETRY) => crate::proto::xdg_surface::SET_WINDOW_GEOMETRY_ARGS,
         (Interface::XdgSurface, crate::proto::xdg_surface::REQ_ACK_CONFIGURE) => crate::proto::xdg_surface::ACK_CONFIGURE_ARGS,
         (Interface::XdgSurface, crate::proto::xdg_surface::REQ_DESTROY) => &[],

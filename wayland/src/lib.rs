@@ -21,5 +21,6 @@ pub mod compositor;
 pub mod session;
 pub mod client;
 pub mod transport;
+pub mod desktop;
 
 pub use wire::{Arg, Header, Value, Stream};
