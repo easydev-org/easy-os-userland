@@ -37,6 +37,7 @@ pub mod sys {
     pub const SLEEP: u64 = 53;
     pub const SENDV: u64 = 55;
     pub const RECVV: u64 = 56;
+    pub const RECVV_NB: u64 = 103;
     pub const PING: u64 = 57;
     pub const CALL: u64 = 58;
     pub const CALLV: u64 = 59;
@@ -166,6 +167,12 @@ pub fn sendv(ep: u64, words: &[u64]) {
 /// Blocking receive of up to `out.len()` words into `out`; returns the count.
 pub fn recvv(ep: u64, out: &mut [u64]) -> usize {
     (unsafe { sys::raw3(sys::RECVV, ep, out.as_mut_ptr() as u64, out.len() as u64) }) as usize
+}
+
+/// NON-BLOCKING receive attempt: returns the count copied, or 0 if no sender is
+/// waiting. Never blocks — lets a server multiplex several endpoints in one loop.
+pub fn recvv_nb(ep: u64, out: &mut [u64]) -> usize {
+    (unsafe { sys::raw3(sys::RECVV_NB, ep, out.as_mut_ptr() as u64, out.len() as u64) }) as usize
 }
 
 /// Slot of the most recently received transferred capability, or -1.

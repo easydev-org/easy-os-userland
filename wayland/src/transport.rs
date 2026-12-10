@@ -65,6 +65,18 @@ pub fn serve_step<T: Transport, F: FnMut(&OutEvent)>(
             *acc_len += 1;
         }
     }
+    process_bytes(acc, acc_len, sess, on_event)
+}
+
+/// Feed any complete wire frames already accumulated in `acc` to `sess` (without
+/// reading from a transport). Lets a server that multiplexes several event sources
+/// (e.g. client IPC + device input) share the exact same framing/decoding logic.
+pub fn process_bytes<F: FnMut(&OutEvent)>(
+    acc: &mut [u8],
+    acc_len: &mut usize,
+    sess: &mut Session,
+    on_event: &mut F,
+) -> ServeStep {
     let mut handled = 0usize;
     loop {
         let mut s = crate::wire::Stream::new(&acc[..*acc_len]);
