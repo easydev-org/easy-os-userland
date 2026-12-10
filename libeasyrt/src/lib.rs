@@ -536,7 +536,12 @@ pub const CAP_DEVICE: u64 = 5;
 /// Find this task's first capability of a given kind (any object id). Services use
 /// this to discover the caps init granted them without hard-coding slot numbers.
 pub fn find_cap_kind(tag: u64) -> Option<usize> {
-    let r = unsafe { sys::raw3(sys::CAP_FIND, tag, u64::MAX, 0) };
+    find_cap_nth(tag, 0)
+}
+/// Find the `nth` (0-based) capability of a kind. Services use this to pick, e.g.,
+/// the 2nd SharedPage they were granted, without knowing slot numbers.
+pub fn find_cap_nth(tag: u64, nth: usize) -> Option<usize> {
+    let r = unsafe { sys::raw3(sys::CAP_FIND, tag, u64::MAX, nth as u64) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 /// Convenience: first Device cap (MMIO window) held by this task.
