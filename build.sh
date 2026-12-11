@@ -1,11 +1,41 @@
 #!/usr/bin/env bash
-# Build Rust user-space programs (no_std, x86_64-unknown-none) linking libeasyrt.
-# Output: userland/build/<name>.elf  (ELF64 EXEC at 0x8000000000, entry _start)
+# easy-os-userland — pure build orchestrator (NO vendored library code; NO submodules).
+#
+# The actual user-space libraries and programs live in their own repos:
+#   easydev-org/easy-os-libeasyrt   -> src/lib.rs        (the runtime syscall wrappers)
+#   easydev-org/easy-os-stdcompat   -> src/lib.rs        (no_std tokio-compat layer)
+#   easydev-org/easy-os-servers     -> <name>/src/main.rs (the servers/drivers/programs)
+# This repo keeps only the glue: idl/, wayland/, manifest/, docs/ and this script.
+#
+# At build time we clone the three dependency repos into build/deps/ (gitignored,
+# never committed — no code duplication) and build everything against them.
 set -eu
 export PATH=/root/.cargo/bin:$PATH
 cd "$(dirname "$0")"
+
 OUT=build
-mkdir -p "$OUT" servers/build
+DEPS="$OUT/deps"
+mkdir -p "$OUT" "$DEPS"
+
+ORG="${EASY_ORG:-easydev-org}"
+# Pin to main; override with EASY_REF_* for reproducibility if needed.
+fetch_dep() {
+  local name="$1" url="https://github.com/${ORG}/$1.git" dst="$DEPS/$1"
+  if [ -d "$dst/.git" ]; then
+    git -C "$dst" fetch -q origin 2>/dev/null || true
+    git -C "$dst" reset -q --hard "${2:-origin/main}" 2>/dev/null || true
+  else
+    git clone -q --depth 1 "$url" "$dst" 2>/dev/null || { echo "[userland] ERROR cloning $url" >&2; exit 1; }
+  fi
+}
+echo "[userland] fetching deps into $DEPS (no submodules, no vendored copies)"
+fetch_dep easy-os-libeasyrt
+fetch_dep easy-os-stdcompat
+fetch_dep easy-os-servers
+
+LIBRT="$DEPS/easy-os-libeasyrt"
+STDC="$DEPS/easy-os-stdcompat"
+SRV="$DEPS/easy-os-servers"
 
 TARGET=x86_64-unknown-none
 COMMON=(
@@ -18,31 +48,33 @@ COMMON=(
 )
 
 echo "[userland] generating RPC code from IDL"
+mkdir -p "$SRV/build"
 for idl in idl/*.idl; do
   [ -f "$idl" ] || continue
   base=$(basename "$idl" .idl)
-  python3 idl/idlgen.py "$idl" "servers/build/${base}_rpc.rs"
+  python3 idl/idlgen.py "$idl" "$SRV/build/${base}_rpc.rs"
 done
 
 echo "[userland] building libeasyrt rlib"
 rustc "${COMMON[@]}" --crate-type=rlib --crate-name libeasyrt \
-  -o "$OUT/libeasyrt.rlib" libeasyrt/src/lib.rs
+  -o "$OUT/libeasyrt.rlib" "$LIBRT/src/lib.rs"
+
+echo "[userland] building stdcompat rlib (no_std tokio-compat layer)"
+rustc "${COMMON[@]}" --crate-type=rlib --crate-name stdcompat \
+  --extern libeasyrt="$OUT/libeasyrt.rlib" \
+  -o "$OUT/libstdcompat.rlib" "$STDC/src/lib.rs"
 
 echo "[userland] building manifest rlib (declarative config)"
 rustc "${COMMON[@]}" --crate-type=rlib --crate-name manifest \
   -o "$OUT/libmanifest.rlib" manifest/src/lib.rs
 
-echo "[userland] building stdcompat rlib (no_std tokio-compat layer)"
-rustc "${COMMON[@]}" --crate-type=rlib --crate-name stdcompat \
-  --extern libeasyrt="$OUT/libeasyrt.rlib" \
-  -o "$OUT/libstdcompat.rlib" stdcompat/src/lib.rs
-
 echo "[userland] building wayland protocol rlib (no_std, host-testable)"
 rustc "${COMMON[@]}" --crate-type=rlib --crate-name wayland \
   -o "$OUT/libwayland.rlib" wayland/src/lib.rs
 
-# Build each program in servers/<dir>/src/main.rs
-for d in servers/*/; do
+# Build each program in the servers repo. Its sources use include!("../../build/x_rpc.rs"),
+# and live at $SRV/<name>/src/main.rs, so RPC output goes to $SRV/build/.
+for d in "$SRV"/*/; do
   [ -f "$d/src/main.rs" ] || continue
   name="$(basename "$d")"
   echo "[userland] building $name"
@@ -59,9 +91,9 @@ for d in servers/*/; do
 done
 echo "[userland] done: $(ls "$OUT"/*.elf 2>/dev/null | wc -l) programs"
 # Wrap each .elf as a linkable binary object (symbols _binary_build_<name>_elf_start/end)
-for d in servers/*/; do
-  [ -f "$d/src/main.rs" ] || continue
-  name="$(basename "$d")"
-  ld -r -b binary -o "$OUT/${name}_elf.o" "$OUT/$name.elf"
+for e in "$OUT"/*.elf; do
+  [ -f "$e" ] || continue
+  name="$(basename "$e" .elf)"
+  ld -r -b binary -o "$OUT/${name}_elf.o" "$e"
 done
 echo "[userland] wrapped $(ls "$OUT"/*_elf.o 2>/dev/null | wc -l) as .o"
