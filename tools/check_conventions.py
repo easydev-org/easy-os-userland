@@ -88,7 +88,7 @@ def check_server(name, path):
             violations.append(f"R1: {raw_hits} raw shared-pointer access(es); use SharedPage/SharedBuffer")
 
     # R2: bare protocol with magic opcodes (skip non-serving programs).
-    if not legacy and not has_waiver(src, "R2_NO_BARE_PROTOCOL"):
+    if not legacy and not driver and not has_waiver(src, "R2_NO_BARE_PROTOCOL"):
         # a recv loop with numeric/negative opcode comparisons and bare send
         if re.search(r"e::recv\(", code) and re.search(r"e::send\(", code):
             if "--handle" not in sys.argv and not re.search(r"serve\(|dispatch|Session::", code):
@@ -98,17 +98,19 @@ def check_server(name, path):
     if not driver and not has_waiver(src, "R3_UNSAFE_JUSTIFIED"):
         lines = src.splitlines()
         for i, ln in enumerate(lines):
-            if "unsafe" not in ln:
+            # Only consider CODE containing the `unsafe` keyword, not comments/docs.
+            code_part = ln.split("//", 1)[0]
+            if "unsafe" not in code_part:
                 continue
-            # Skip crate/module attributes and allow-lists: `#![allow(unsafe_code)]`,
-            # `#[allow(unsafe_code)]`, `#![forbid(...)]` — these are not unsafe code.
             st = ln.strip()
             if st.startswith("#!") or st.startswith("#["):
                 continue
             if "allow(unsafe_code)" in ln or "forbid(unsafe_code)" in ln:
                 continue
-            prev = lines[i - 1] if i > 0 else ""
-            if "SAFETY" in ln or "SAFETY" in prev or "// safe" in ln.lower():
+            # Accept a SAFETY note on the same line or within the 3 lines above
+            # (multi-line `// SAFETY: ...` rationale is idiomatic).
+            window = "\n".join(lines[max(0, i - 3):i + 1])
+            if "SAFETY" in window:
                 continue
             violations.append(f"R3: unsafe at line {i+1} lacks // SAFETY justification")
 
