@@ -71,8 +71,8 @@ create_notification / irq_bind / map_shared / clock_* / find_cap_*`。
 真实、可跑的（不是 demo）：
 - **驱动**：`virtio_blk_rs`（块，ep60/61）、`virtio_net_rs`（网 TX+RX，ep80/81，**内核零网络代码**）、
   `virtio_gpu_rs`、`virtio_input_rs`（后两者 persistent）
-- **存储**：`easyfs_rs`（读一个超简的 `EASYFS01` 磁盘布局：超级块 + 最多 8 个文件表项，
-  读文件 / ls / mount，ep50/51；**只读、无写、无目录树、无 inode**）
+- **存储**：`easyfs_rs`（唯一磁盘格式 `EASYFS03`：多扇区文件表 + 目录项，ep50/51；
+  PATH_OPEN/READ_CHUNK/OPEN/CREATE/WRITE/MKDIR/READDIR/UNLINK/STAT，可写；无 inode，目录即带 DIR 位的路径项）
 - **桌面**：`wayland_compositor_rs` + 原生 Wayland 协议栈（`wayland/`，无 libwayland）+ `wlprobe`
 - **系统**：`init_rs`（声明式 init：解析 manifest、按 need 授权、spawn、故障监督、persistent/task 区分）、
   `consoleserver_rs`（控制台策略）、`timerserver_rs`（IRQ0 → Notification）
