@@ -66,9 +66,10 @@ fi
 
 # ---------------------------------------------------------------------------
 # Build all servers with CARGO (each server is its own crate in the workspace at
-# $SRV/Cargo.toml). Dependencies (libeasyrt/stdcompat/manifest/wayland) are path
-# deps; smoltcp/miniz_oxide resolve from netlib/vendor (offline). This gives real
-# per-crate isolation: a new server is just a new member crate, no edits here.
+# $SRV/Cargo.toml). All shared crates (libeasyrt, stdcompat, manifest, wayland,
+# smoltcp, miniz_oxide) are pinned by GIT in the workspace's [workspace.dependencies]
+# — no local relative paths, so the workspace builds from any checkout. A new
+# server is just a new member crate, no edits here.
 # Optional EASY_SERVERS="a b c" builds only those (cargo -p); EASY_SKIP="x y" skips.
 # ---------------------------------------------------------------------------
 echo "[userland] building servers via cargo (workspace at $SRV)"
@@ -82,6 +83,10 @@ fi
 SERVE_BUILD_ARGS=( )
 for n in ${EASY_SKIP:-}; do SERVE_BUILD_ARGS+=( --exclude "$n" ); done
 
+# Fill the cargo registry/git cache once (git deps need a one-time fetch). Best
+# effort: if offline already has the cache, this fails harmlessly and the
+# subsequent --offline build uses the cache.
+( cd "$SRV" && cargo fetch 2>/dev/null ) || echo "[userland] cargo fetch skipped (using cache/offline)"
 ( cd "$SRV" && CARGO_NET_OFFLINE=true cargo build --release --offline "${PKGS[@]}" "${SERVE_BUILD_ARGS[@]}" ) \
     2>&1 | grep -E "^(error|warning: unused|    Finished|   Compiling [a-z])" | tail -20 || true
 
