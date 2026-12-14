@@ -108,6 +108,7 @@ pub mod role {
     pub const FS: u32 = 5;         // filesystem server
     pub const BLK: u32 = 6;        // block driver
     pub const NET: u32 = 7;        // virtio-net driver + smoltcp stack
+    pub const NETCLIENT: u32 = 8;  // TCP-terminal client (talks to netstack)
 }
 
 /// Sentinel `elf_len` meaning "this service is a path, not an inline ELF". The
