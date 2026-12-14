@@ -67,7 +67,7 @@ def parse(text):
     name, body = m.group(1), m.group(2)
 
     def width(t):
-        if t == "cap" or t == "buffer":
+        if t == "cap" or t == "buffer" or t == "region":
             raise SystemExit(f"idlgen: `{t}` has no numeric width (handled specially)")
         if t in W:
             return W[t]
@@ -78,7 +78,7 @@ def parse(text):
         raise SystemExit(f"idlgen: unknown type {t}")
 
     def valid(t):
-        return t == "cap" or t == "buffer" or t in W or t in structs or t in enums
+        return t == "cap" or t == "buffer" or t == "region" or t in W or t in structs or t in enums
 
     methods = []
     for line in body.split(";"):
@@ -298,10 +298,15 @@ def gen(name, methods, structs, enums, width):
     def has_buf(mth):
         return (mth.ret == "buffer") or any(t == "buffer" for _, t in mth.params)
 
+    def has_region(mth):
+        # A `region` param travels as a SharedRegion capability (zero-copy, no
+        # 4 KiB limit). It is cap-like on the wire but maps to a SharedBuffer.
+        return any(t == "region" for _, t in mth.params)
+
     def is_wide(mth):
         if mth.stop:
             return False
-        if has_cap(mth) or has_buf(mth):
+        if has_cap(mth) or has_buf(mth) or has_region(mth):
             return True
         pw = sum(width(t) for _, t in mth.params)
         rw = width(mth.ret)
@@ -312,12 +317,18 @@ def gen(name, methods, structs, enums, width):
     a("#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]")
     a("pub struct CapSlot(pub u64);")
     def repr(t):
-        # client-side type: buffer param is &[u8]
-        return "CapSlot" if t == "cap" else ("&[u8]" if t == "buffer" else t)
+        # client-side type: buffer param is &[u8]; region param is &SharedBuffer
+        if t == "cap": return "CapSlot"
+        if t == "buffer": return "&[u8]"
+        if t == "region": return "&::libeasyrt::SharedBuffer"
+        return t
 
     def repr_s(t):
-        # server-side type: buffer is owned Buffer
-        return "CapSlot" if t == "cap" else ("::libeasyrt::Buffer" if t == "buffer" else t)
+        # server-side type: buffer is owned Buffer; region is a mapped SharedBuffer
+        if t == "cap": return "CapSlot"
+        if t == "buffer": return "::libeasyrt::Buffer"
+        if t == "region": return "::libeasyrt::SharedBuffer"
+        return t
 
     # ---- per-method arg encoders ----
     # nar row: packed u32; wide: word arrays assembled by client/server directly.
@@ -446,6 +457,39 @@ def gen(name, methods, structs, enums, width):
         sig = ", ".join(f"{pn}: {repr(pt)}" for pn, pt in params)
         call_args = ", ".join(pn for pn, _ in params)
         rt = mth.ret
+        if has_region(mth):
+            # A `region` param is passed by capability (zero-copy SharedBuffer, no
+            # 4 KiB limit). Other scalar words ride along; the buffer's length and
+            # cap are appended by call_buffer. Server maps the SAME pages.
+            region_params = [pn for pn, pt in mth.params if pt == "region"]
+            scalar_params = [(pn, pt) for pn, pt in mth.params if pt != "region"]
+            # Only support a single region param per method (the common case).
+            buf = region_params[0]
+            # Encode scalar params into words (each scalar -> one word).
+            a(f"    fn {mth.name}(&self, {sig}) -> {repr(rt)} {{")
+            a("        let mut words = [0u64; ::libeasyrt::MSG_WORDS - 2];")
+            idx = 0
+            for pn, pt in scalar_params:
+                if pt in ("cap", "buffer"):
+                    continue
+                if is_struct(pt) or is_enum(pt):
+                    a(f"        words[{idx}] = pack_{pt}({pn}) as u64;")
+                else:
+                    a(f"        words[{idx}] = {pn} as u64;")
+                idx += 1
+            a(f"        let reply = self.call_buffer(Op::{mth.name.capitalize()}.code(), &words[..{idx}], {buf});")
+            if rt == "u64":
+                a("        reply")
+            elif rt == "u32":
+                a("        reply as u32")
+            elif rt == "u16":
+                a("        reply as u16")
+            elif rt == "u8":
+                a("        reply as u8")
+            else:
+                a("        reply")
+            a("    }")
+            continue
         if is_wide(mth):
             if mth.throws:
                 a(f"    fn {mth.name}(&self, {sig}) -> Result<{rt}, Error> {{")
@@ -641,6 +685,49 @@ def gen(name, methods, structs, enums, width):
                 a(f"            Some((write_val_{rt}(v, out), -1))")
             a("        }")
         a("        _ => None, // not a capability-bearing method")
+        a("    }")
+        a("}")
+        a("")
+
+    # ---- dispatch_region: methods carrying a `region` (SharedBuffer) param ----
+    # The buffer cap is delivered with the request; `buf_len` is its usable size.
+    # `in_cap` is the delivered capability slot. The handler maps the SAME pages
+    # (recv_buffer) and passes the SharedBuffer to the server method.
+    region_methods = [m for m in methods if not m.stop and has_region(m)]
+    if region_methods:
+        a("/// Dispatch a request that carries a `region` (SharedBuffer) capability.")
+        a("/// `buf_len` is the usable byte count; `in_cap` is the delivered cap slot")
+        a("/// (-1 if none). Returns Some(reply_word) or None to stop.")
+        a("pub fn dispatch_region<S: Server>(srv: &mut S, op: u32, inw: &[u64], buf_len: usize, in_cap: i64) -> Option<u64> {")
+        a("    match op {")
+        for mth in region_methods:
+            region_params = [pn for pn, pt in mth.params if pt == "region"]
+            buf = region_params[0]
+            scalar_params = [(pn, pt) for pn, pt in mth.params if pt != "region"]
+            a(f"        {mth.op} => {{")
+            a(f"            let buf = ::libeasyrt::recv_buffer(buf_len)?;")
+            # decode scalar params from inw (each one word)
+            idx = 0
+            callargs = []
+            for pn, pt in scalar_params:
+                if pt in ("cap", "buffer"):
+                    callargs.append("Default::default()")
+                    continue
+                if is_struct(pt) or is_enum(pt):
+                    a(f"            let {pn} = unpack_{pt}(inw[{idx}] as u32);")
+                else:
+                    a(f"            let {pn} = inw[{idx}] as {pt};")
+                idx += 1
+                callargs.append(pn)
+            callargs.append(buf)
+            rt = mth.ret
+            call = ", ".join(callargs)
+            if rt == "u64":
+                a(f"            Some(srv.{mth.name}({call}))")
+            else:
+                a(f"            Some(srv.{mth.name}({call}) as u64)")
+            a("        }")
+        a("        _ => None,")
         a("    }")
         a("}")
         a("")

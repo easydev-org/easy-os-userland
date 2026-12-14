@@ -52,6 +52,18 @@ for idl in idl/*.idl; do
   python3 idl/idlgen.py "$idl" "$SRV/build/${base}_rpc.rs"
 done
 
+# Enforce the server conventions (shared-buffer semantics, IDL usage, unsafe
+# justification, no bulk-in-IPC). Non-fatal by default (prints a report); set
+# EASY_STRICT_CONVENTIONS=1 to fail the build on any violation.
+if [ -x python3 ] || command -v python3 >/dev/null 2>&1; then
+  echo "[userland] checking server conventions"
+  if [ "${EASY_STRICT_CONVENTIONS:-0}" = "1" ]; then
+    python3 tools/check_conventions.py "$SRV" --strict || exit 1
+  else
+    python3 tools/check_conventions.py "$SRV" 2>/dev/null | tail -6
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # Build all servers with CARGO (each server is its own crate in the workspace at
 # $SRV/Cargo.toml). Dependencies (libeasyrt/stdcompat/manifest/wayland) are path
