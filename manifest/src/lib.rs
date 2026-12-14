@@ -110,6 +110,7 @@ pub mod role {
     pub const NET: u32 = 7;        // virtio-net driver + smoltcp stack
     pub const NETCLIENT: u32 = 8;  // TCP-terminal client (talks to netstack)
     pub const FETCH: u32 = 9;      // network->disk fetcher: net + writable fs
+    pub const VMM: u32 = 10;       // hypervisor: guest-RAM/disk regions + fs channel
 }
 
 /// Sentinel `elf_len` meaning "this service is a path, not an inline ELF". The
