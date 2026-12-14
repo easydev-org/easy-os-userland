@@ -113,6 +113,106 @@ pub mod role {
     pub const VMM: u32 = 10;       // hypervisor: guest-RAM/disk regions + fs channel
 }
 
+/// Typed capability interfaces (Phase 1 of the role->session migration).
+///
+/// A service's capabilities are described as a list of *interface* descriptors,
+/// not a single integer identity. `role` remains as a compatibility alias that
+/// expands to an interface list via `role_ifaces()`. New services can (later,
+/// manifest v3) declare their interfaces explicitly instead of a role. init wires
+/// each interface by *type* (see `wire_iface` in init_rs), so adding a component
+/// never requires a new global number and never touches the CAP[] layout of others.
+///
+/// Direction is part of the interface (client vs server side of a session), so
+/// e.g. the display-ready notification is DISPLAY_NOTIF_SEND for the compositor
+/// and DISPLAY_NOTIF_RECV for the gpu driver — exactly like a Genode session has
+/// a client and a server capability.
+pub mod iface {
+    pub const NONE: u16 = 0;
+    // GPU driver
+    pub const GPU_DEVICE: u16 = 1;          // virtio-gpu MMIO (RW)
+    pub const FRAMEBUFFER_RW: u16 = 2;      // scanout region (RW)
+    pub const DISPLAY_NOTIF_RECV: u16 = 3;  // wait page-flip (RECV)
+    pub const DISPLAY_NOTIF_SEND: u16 = 4;  // signal page-flip (SEND)
+    // Input
+    pub const INPUT_DEVICE: u16 = 5;        // virtio-input MMIO (RW)
+    pub const SCRATCH_PAGE_RW: u16 = 6;     // one fresh SharedPage (RW); arg = count
+    pub const INPUT_CFG_PAGE: u16 = 7;      // input cfg page (RO, persistent=1)
+    pub const INPUT_RING_RW: u16 = 8;       // input event ring (RW)
+    pub const IRQ_NOTIF_RECV: u16 = 9;      // device IRQ notification (RECV)
+    pub const INPUT_NOTIF_SEND: u16 = 10;   // input-ready (SEND)
+    pub const INPUT_NOTIF_RECV: u16 = 11;   // input-ready (RECV)
+    // Window client / compositor rendezvous
+    pub const CLIENT_EP_SEND: u16 = 12;
+    pub const CLIENT_EP_RECV: u16 = 13;
+    // Network
+    pub const NET_DEVICE: u16 = 14;         // virtio-net MMIO (RW)
+    pub const TCP_REQ_SEND: u16 = 15;       // netstack client: request (SEND)
+    pub const TCP_REP_RECV: u16 = 16;       // netstack client: reply (RECV)
+    pub const TCP_REQ_RECV: u16 = 17;       // netstack server: request (RECV)
+    pub const TCP_REP_SEND: u16 = 18;       // netstack server: reply (SEND)
+    // Filesystem channel (50/51 + control page)
+    pub const FS_CTL_PAGE_RW: u16 = 19;     // fs control page (RW)
+    pub const FS_REQ_SEND: u16 = 20;        // fs client: request (SEND)
+    pub const FS_REP_RECV: u16 = 21;        // fs client: reply (RECV)
+    // Hypervisor
+    pub const GUEST_RAM_REGION: u16 = 22;   // 256 MiB guest RAM region (RW)
+    pub const DISK_REGION: u16 = 23;        // 64 MiB disk region (RW)
+}
+
+/// One declared interface request: a type plus an integer arg (count / size hint).
+#[derive(Clone, Copy, Debug)]
+pub struct Iface {
+    pub ty: u16,
+    pub arg: u32,
+}
+
+const fn i(ty: u16) -> Iface { Iface { ty, arg: 0 } }
+const fn ic(ty: u16, arg: u32) -> Iface { Iface { ty, arg } }
+
+// Compatibility table: role -> interface list. MUST preserve the historical
+// order (init grants in order; clients discover caps by nth-of-kind). This is the
+// single declaration of "what a role means"; init's wire_iface implements each ty.
+use crate::iface as I;
+
+/// The interface list for a well-known role (empty for NONE / unknown).
+const IF_GPU: &[Iface] = &[i(I::GPU_DEVICE), i(I::SCRATCH_PAGE_RW), i(I::FRAMEBUFFER_RW), i(I::DISPLAY_NOTIF_RECV)];
+const IF_INPUT: &[Iface] = &[
+    i(I::INPUT_DEVICE), i(I::SCRATCH_PAGE_RW), i(I::SCRATCH_PAGE_RW), i(I::INPUT_CFG_PAGE),
+    i(I::INPUT_RING_RW), i(I::IRQ_NOTIF_RECV), i(I::INPUT_NOTIF_SEND),
+];
+const IF_COMPOSITOR: &[Iface] = &[
+    i(I::FRAMEBUFFER_RW), i(I::INPUT_RING_RW), i(I::INPUT_NOTIF_RECV),
+    i(I::DISPLAY_NOTIF_SEND), i(I::CLIENT_EP_RECV),
+];
+const IF_CLIENT: &[Iface] = &[i(I::CLIENT_EP_SEND)];
+const IF_NETCLIENT: &[Iface] = &[i(I::TCP_REQ_SEND), i(I::TCP_REP_RECV)];
+const IF_FETCH: &[Iface] = &[
+    i(I::TCP_REQ_SEND), i(I::TCP_REP_RECV),
+    i(I::FS_CTL_PAGE_RW), i(I::FS_REQ_SEND), i(I::FS_REP_RECV),
+];
+const IF_VMM: &[Iface] = &[
+    i(I::GUEST_RAM_REGION), i(I::DISK_REGION),
+    i(I::FS_CTL_PAGE_RW), i(I::FS_REQ_SEND), i(I::FS_REP_RECV),
+];
+const IF_NET: &[Iface] = &[
+    i(I::NET_DEVICE), ic(I::SCRATCH_PAGE_RW, 4), i(I::TCP_REQ_RECV), i(I::TCP_REP_SEND),
+];
+const IF_NONE: &[Iface] = &[];
+
+pub fn role_ifaces(role: u32) -> &'static [Iface] {
+    match role {
+        role::GPU => IF_GPU,
+        role::INPUT => IF_INPUT,
+        role::COMPOSITOR => IF_COMPOSITOR,
+        role::CLIENT => IF_CLIENT,
+        role::NETCLIENT => IF_NETCLIENT,
+        role::FETCH => IF_FETCH,
+        role::VMM => IF_VMM,
+        role::NET => IF_NET,
+        _ => IF_NONE,
+    }
+}
+
 /// Sentinel `elf_len` meaning "this service is a path, not an inline ELF". The
 /// service `name` then holds the path. Chosen as u64::MAX so no real ELF length
 /// can collide with it (an inline image is bounded far below that).
