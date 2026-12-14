@@ -105,3 +105,23 @@ init 里加一个 `load_from_fs(path) -> &[u8]`：
 4. servers/init_rs：加 `load_from_fs` + marker 分支。
 5. 拼一个自测 boot：spawn fs server + init，跑 `/bin/hello`，看串口。
 6. 文档更新 + 提交（userland 仓库 commit manifest/tools/docs；servers 仓库 commit fs/init）。
+
+---
+
+## M2 进度：写支持 + fd 语义（已完成）
+
+在 M1 的读路径之上加了 fd 写路径（easyfs v2，servers 仓库）：
+
+- **协议**：`OPEN(-12)` = path + flags(bit0=create, bit1=truncate) → `handle=(len<<16)|token`；
+  `WRITE_CHUNK(-13)` = handle + chunk → 写一个 512B 扇区、扩展长度、持久化表。
+  handle 就是表内 token（fd 的微内核版；每-fd 独立状态留给后续）。
+- **落盘**：`drv_write` 走 ring-3 blk 的写路径；`flush_table` 把整表写回 sector0；
+  `high_water` 把新文件放在最后一个已用数据扇区之后。
+- **约束**：表项上限 7 个（保证整表在一扇区内，持久化=单次读改写，最简正确）。
+- **页布局**（关键，避免互相覆盖）：blk 暂存 [0..512] / 读 staging [512..] /
+  path [1024] / 参数 [1280..] / 写 payload [1536..]。
+- **验证（kernel 自测 M2-VFS）**：client OPEN(create) `/tmp/m2` → WRITE 512B 图案 →
+  PATH_OPEN 校验长度 → READ_CHUNK 逐字节比对一致 → 打 `M2_OK(0xDE20)`；后续 M21 的
+  `ls /disk` 里出现 `/tmp/m2`，证明文件真落盘持久化。
+
+提交：servers `2bcfbd9`、kernel `2ae1790`。
