@@ -78,10 +78,29 @@ pub struct Service<'a> {
     /// via the VFS server before spawning; `elf` is empty. If false, `elf` holds the
     /// image inline (the original behaviour).
     pub is_path: bool,
+    /// Well-known ROLE of this service (0 = none). Init uses the role to wire the
+    /// exact capability layout a given subsystem expects (e.g. the compositor gets
+    /// fb + input ring + notifs + the client endpoint; the gpu driver gets the
+    /// device + queue page + fb + display notif). Encoded in flags bits 8..31.
+    pub role: u32,
 }
 
 /// Flags word bits.
 const FLAG_PERSIST: u64 = 1 << 0;
+/// Role is stored in the upper bits of the flags word (bits 8..31).
+const ROLE_SHIFT: u32 = 8;
+const ROLE_MASK: u64 = 0xff_ffff << ROLE_SHIFT;
+
+/// Well-known service roles (used by init to wire capabilities by role). 0 = none.
+pub mod role {
+    pub const NONE: u32 = 0;
+    pub const GPU: u32 = 1;        // virtio-gpu driver
+    pub const INPUT: u32 = 2;      // virtio-input driver
+    pub const COMPOSITOR: u32 = 3; // wayland compositor
+    pub const CLIENT: u32 = 4;     // a window client
+    pub const FS: u32 = 5;         // filesystem server
+    pub const BLK: u32 = 6;        // block driver
+}
 
 /// Sentinel `elf_len` meaning "this service is a path, not an inline ELF". The
 /// service `name` then holds the path. Chosen as u64::MAX so no real ELF length
@@ -145,7 +164,7 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         off += 8;
         if elf_raw == PATH_MARKER {
             // Path service: name is the path, no inline ELF follows.
-            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true });
+            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true, role: ((flags & ROLE_MASK) >> ROLE_SHIFT) as u32 });
             continue;
         }
         let elf_len = elf_raw as usize;
@@ -155,7 +174,7 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let elf = &buf[off..off + elf_len];
         off += align8(elf_len);
 
-        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false });
+        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, role: ((flags & ROLE_MASK) >> ROLE_SHIFT) as u32 });
     }
     Ok(n)
 }
@@ -231,7 +250,13 @@ impl<'a> Builder<'a> {
     /// Append a service whose image is a FILESYSTEM PATH (loaded by init via the
     /// VFS at boot) instead of inline ELF bytes. The path goes in the name field;
     /// `elf_len` is written as PATH_MARKER.
+    pub fn add_path_role(&mut self, path: &[u8], need: CapNeed, persist: bool, role: u32) -> Option<()> {
+        self.add_path_role_impl(path, need, persist, role)
+    }
     pub fn add_path(&mut self, path: &[u8], need: CapNeed, persist: bool) -> Option<()> {
+        self.add_path_role_impl(path, need, persist, 0)
+    }
+    fn add_path_role_impl(&mut self, path: &[u8], need: CapNeed, persist: bool, role: u32) -> Option<()> {
         if path.len() > MAX_NAME {
             return None;
         }
@@ -243,7 +268,8 @@ impl<'a> Builder<'a> {
         self.off += npad;
         self.write_u64(self.off, need.0 as u64)?;
         self.off += 8;
-        self.write_u64(self.off, if persist { FLAG_PERSIST } else { 0 })?;
+        let flags = (if persist { FLAG_PERSIST } else { 0 }) | (((role as u64) << ROLE_SHIFT) & ROLE_MASK);
+        self.write_u64(self.off, flags)?;
         self.off += 8;
         self.write_u64(self.off, PATH_MARKER)?;
         self.off += 8;
