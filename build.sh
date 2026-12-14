@@ -105,6 +105,12 @@ for d in "$SRV"/*/; do
       EXTRA_NET=( -L "$NETLIB" --extern "smoltcp=$SMOLTCP_RLIB" )
     fi
   fi
+  if [ "$name" = "sqfs_rs" ] && [ -d "$NETLIB" ]; then
+    MINIZ_RLIB="$(ls "$NETLIB"/libminiz_oxide-*.rlib 2>/dev/null | head -1)"
+    if [ -n "$MINIZ_RLIB" ]; then
+      EXTRA_NET=( -L "$NETLIB" --extern "miniz_oxide=$MINIZ_RLIB" )
+    fi
+  fi
   rustc "${COMMON[@]}" --extern libeasyrt="$OUT/libeasyrt.rlib" \
     --extern wayland="$OUT/libwayland.rlib" \
     --extern manifest="$OUT/libmanifest.rlib" \

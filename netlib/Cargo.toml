@@ -11,6 +11,8 @@ path = "shim.rs"
 smoltcp = { version = "0.11", default-features = false, features = [
   "medium-ethernet","proto-ipv4","socket-udp","socket-tcp","socket-icmp"
 ] }
+# Pure-Rust zlib inflate (no_std): used by the squashfs read-only fs server.
+miniz_oxide = { version = "0.8", default-features = false }
 
 [profile.release]
 panic = "abort"

@@ -3,3 +3,4 @@
 //! against the produced smoltcp rlib; the kernel has zero net code.
 #![no_std]
 pub use smoltcp;
+pub use miniz_oxide;
