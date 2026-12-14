@@ -31,7 +31,7 @@
 /// Magic identifying a manifest buffer.
 pub const MAGIC: u64 = 0x4541_5359_4d46_5354;
 /// Supported manifest version.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 /// Max services a manifest may declare.
 pub const MAX_SERVICES: usize = 16;
 /// Max name length.
@@ -74,10 +74,15 @@ pub struct Service<'a> {
     /// Long-running service: init keeps it alive and never joins it (desktop).
     pub persist: bool,
     pub elf: &'a [u8],
-    /// If true, `name` is a filesystem PATH (e.g. "/bin/hello") that init must load
-    /// via the VFS server before spawning; `elf` is empty. If false, `elf` holds the
-    /// image inline (the original behaviour).
+    /// If true, the image is loaded from the VFS at `path` (relative to init's
+    /// rootfs capability) before spawning; `elf` is empty. If false, `elf` holds the
+    /// image inline. NOTE: `name` is the LOGICAL identity (used to diff generations
+    /// and match running services); `path` is only WHERE the bytes live. Moving a
+    /// service to a different path does NOT change its identity.
     pub is_path: bool,
+    /// The filesystem location to load from when `is_path` (empty otherwise). This
+    /// is resolved RELATIVE TO the rootfs capability init holds (no global namespace).
+    pub path: &'a [u8],
     /// Well-known ROLE of this service (0 = none). Init uses the role to wire the
     /// exact capability layout a given subsystem expects (e.g. the compositor gets
     /// fb + input ring + notifs + the client endpoint; the gpu driver gets the
@@ -155,6 +160,15 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let name = &buf[off..off + name_len];
         off += align8(name_len);
 
+        // v2: separate path field.
+        let path_len = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
+        off += 8;
+        if path_len > MAX_NAME || off + align8(path_len) > buf.len() {
+            return Err(ParseError::BadLength);
+        }
+        let path = &buf[off..off + path_len];
+        off += align8(path_len);
+
         let need = rd_u64(buf, off).ok_or(ParseError::TooShort)? as u32;
         off += 8;
         let flags = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
@@ -163,8 +177,8 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let elf_raw = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
         if elf_raw == PATH_MARKER {
-            // Path service: name is the path, no inline ELF follows.
-            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true, role: ((flags & ROLE_MASK) >> ROLE_SHIFT) as u32 });
+            // Path service: load from `path` via VFS; name is the logical identity.
+            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true, path, role: ((flags & ROLE_MASK) >> ROLE_SHIFT) as u32 });
             continue;
         }
         let elf_len = elf_raw as usize;
@@ -174,7 +188,7 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let elf = &buf[off..off + elf_len];
         off += align8(elf_len);
 
-        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, role: ((flags & ROLE_MASK) >> ROLE_SHIFT) as u32 });
+        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, path: &[], role: ((flags & ROLE_MASK) >> ROLE_SHIFT) as u32 });
     }
     Ok(n)
 }
@@ -222,11 +236,13 @@ impl<'a> Builder<'a> {
         }
         let npad = align8(name.len());
         let epad = align8(elf.len());
-        self.ensure(8 + npad + 8 + 8 + 8 + epad)?;
+        self.ensure(8 + npad + 8 + 8 + 8 + 8 + epad)?;
         self.write_u64(self.off, name.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + name.len()].copy_from_slice(name);
         self.off += npad;
+        self.write_u64(self.off, 0u64)?; // path_len = 0 (inline)
+        self.off += 8;
         self.write_u64(self.off, need.0 as u64)?;
         self.off += 8;
         self.write_u64(self.off, if persist { FLAG_PERSIST } else { 0 })?;
@@ -257,15 +273,29 @@ impl<'a> Builder<'a> {
         self.add_path_role_impl(path, need, persist, 0)
     }
     fn add_path_role_impl(&mut self, path: &[u8], need: CapNeed, persist: bool, role: u32) -> Option<()> {
-        if path.len() > MAX_NAME {
+        // Legacy convenience: logical name == path.
+        self.add_named(path, path, need, persist, role)
+    }
+
+    /// Add a service with a LOGICAL name and a separate filesystem PATH (the
+    /// modern form): `name` identifies the service across generations; `path` is
+    /// where its image lives in the rootfs capability. Moving the image elsewhere
+    /// does not change its identity.
+    pub fn add_named(&mut self, name: &[u8], path: &[u8], need: CapNeed, persist: bool, role: u32) -> Option<()> {
+        if name.len() > MAX_NAME || path.len() > MAX_NAME {
             return None;
         }
-        let npad = align8(path.len());
-        self.ensure(8 + npad + 8 + 8 + 8)?;
+        let npad = align8(name.len());
+        let ppad = align8(path.len());
+        self.ensure(8 + npad + 8 + ppad + 8 + 8 + 8)?;
+        self.write_u64(self.off, name.len() as u64)?;
+        self.off += 8;
+        self.buf[self.off..self.off + name.len()].copy_from_slice(name);
+        self.off += npad;
         self.write_u64(self.off, path.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + path.len()].copy_from_slice(path);
-        self.off += npad;
+        self.off += ppad;
         self.write_u64(self.off, need.0 as u64)?;
         self.off += 8;
         let flags = (if persist { FLAG_PERSIST } else { 0 }) | (((role as u64) << ROLE_SHIFT) & ROLE_MASK);
