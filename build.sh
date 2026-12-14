@@ -97,10 +97,27 @@ for d in "$SRV"/*/; do
     -o "$OUT/$name.elf" "$d/src/main.rs"
 done
 echo "[userland] done: $(ls "$OUT"/*.elf 2>/dev/null | wc -l) programs"
-# Wrap each .elf as a linkable binary object (symbols _binary_build_<name>_elf_start/end)
+# Wrap each .elf as a linkable binary object (symbols _binary_build_<name>_elf_start/end).
+# STRIP first: these are embedded as data in the kernel image, and the unstripped
+# ELFs are ~700KB each almost entirely of debug sections (a stripped one is 1-7KB
+# and loads identically — the ELF loader only needs program headers + LOAD data).
+# Strip into a file literally named "<name>_elf" placed under build/, then wrap it
+# with `ld -r -b binary` from within build/ so the produced symbols are exactly
+# _binary_build_<name>_elf_start / _end (what the kernel + desktop reference).
+SHIM="$(cd "$OUT" && pwd)/_shim"; rm -rf "$SHIM"; mkdir -p "$SHIM"
+OUTABS="$(cd "$OUT" && pwd)"
 for e in "$OUT"/*.elf; do
   [ -f "$e" ] || continue
   name="$(basename "$e" .elf)"
-  ld -r -b binary -o "$OUT/${name}_elf.o" "$e"
+  strip -s -o "$SHIM/${name}_elf" "$e" 2>/dev/null || cp "$e" "$SHIM/${name}_elf"
+  # Wrap from inside _shim so the symbol is _binary_<name>_elf_start/end.
+  ( cd "$SHIM" && ld -r -b binary -o "${name}_elf.o" "${name}_elf" )
+  # Move to OUT and rename symbols to the historical _binary_build_<name>_elf_*.
+  mv "$SHIM/${name}_elf.o" "$OUTABS/${name}_elf.o"
+  objcopy --redefine-sym "_binary_${name}_elf_start=_binary_build_${name}_elf_start" \
+          --redefine-sym "_binary_${name}_elf_end=_binary_build_${name}_elf_end" \
+          --redefine-sym "_binary_${name}_elf_size=_binary_build_${name}_elf_size" \
+          "$OUTABS/${name}_elf.o" 2>/dev/null || true
 done
+rm -rf "$SHIM"
 echo "[userland] wrapped $(ls "$OUT"/*_elf.o 2>/dev/null | wc -l) as .o"
