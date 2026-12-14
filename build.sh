@@ -22,8 +22,12 @@ ORG="${EASY_ORG:-easydev-org}"
 fetch_dep() {
   local name="$1" url="https://github.com/${ORG}/$1.git" dst="$DEPS/$1"
   if [ -d "$dst/.git" ]; then
-    git -C "$dst" fetch -q origin 2>/dev/null || true
-    git -C "$dst" reset -q --hard "${2:-origin/main}" 2>/dev/null || true
+    if [ "${EASY_NO_RESET:-0}" = "1" ]; then
+      echo "[userland] keeping existing $name (EASY_NO_RESET=1)"
+    else
+      git -C "$dst" fetch -q origin 2>/dev/null || true
+      git -C "$dst" reset -q --hard "${2:-origin/main}" 2>/dev/null || true
+    fi
   else
     git clone -q --depth 1 "$url" "$dst" 2>/dev/null || { echo "[userland] ERROR cloning $url" >&2; exit 1; }
   fi
@@ -77,6 +81,9 @@ rustc "${COMMON[@]}" --crate-type=rlib --crate-name wayland \
 for d in "$SRV"/*/; do
   [ -f "$d/src/main.rs" ] || continue
   name="$(basename "$d")"
+  # easyemu_vmm_rs links an external libeasyemu_vmm rlib that build.sh does not
+  # produce; skip it so the rest of the userland builds cleanly.
+  if [ "$name" = "easyemu_vmm_rs" ]; then echo "[userland] skip $name (external rlib)"; continue; fi
   echo "[userland] building $name"
   rustc "${COMMON[@]}" --extern libeasyrt="$OUT/libeasyrt.rlib" \
     --extern wayland="$OUT/libwayland.rlib" \
