@@ -41,15 +41,8 @@ LIBRT="$DEPS/easy-os-libeasyrt"
 STDC="$DEPS/easy-os-stdcompat"
 SRV="$DEPS/easy-os-servers"
 
-TARGET=x86_64-unknown-none
-COMMON=(
-  --edition 2021
-  --target "$TARGET"
-  -C panic=abort
-  -C relocation-model=pic
-  -C opt-level=2
-  -C debuginfo=0
-)
+# Servers are built via cargo (workspace at $SRV/Cargo.toml); target + codegen
+# flags live in $SRV/.cargo/config.toml.
 
 echo "[userland] generating RPC code from IDL"
 mkdir -p "$SRV/build"
@@ -59,71 +52,43 @@ for idl in idl/*.idl; do
   python3 idl/idlgen.py "$idl" "$SRV/build/${base}_rpc.rs"
 done
 
-echo "[userland] building libeasyrt rlib"
-rustc "${COMMON[@]}" --crate-type=rlib --crate-name libeasyrt \
-  -o "$OUT/libeasyrt.rlib" "$LIBRT/src/lib.rs"
-
-echo "[userland] building stdcompat rlib (no_std tokio-compat layer)"
-rustc "${COMMON[@]}" --crate-type=rlib --crate-name stdcompat \
-  --extern libeasyrt="$OUT/libeasyrt.rlib" \
-  -o "$OUT/libstdcompat.rlib" "$STDC/src/lib.rs"
-
-echo "[userland] building manifest rlib (declarative config)"
-rustc "${COMMON[@]}" --crate-type=rlib --crate-name manifest \
-  -o "$OUT/libmanifest.rlib" manifest/src/lib.rs
-
-echo "[userland] building wayland protocol rlib (no_std, host-testable)"
-rustc "${COMMON[@]}" --crate-type=rlib --crate-name wayland \
-  -o "$OUT/libwayland.rlib" wayland/src/lib.rs
-
-# Build the vendored network library (smoltcp + deps) to rlibs for the no_std
-# x86_64-unknown-none target. It is VENDORED (netlib/vendor) and built OFFLINE, so
-# the build never needs the network. The kernel has zero net code; netstack_rs is a
-# userspace TCP/IP service that links these rlibs.
-NETLIB="$OUT/netlib"
-if [ -d "netlib/vendor" ]; then
-  echo "[userland] building vendored netlib (smoltcp) -> $NETLIB"
-  ( cd netlib && CARGO_NET_OFFLINE=true cargo build --release --offline --target x86_64-unknown-none ) \
-      >/dev/null 2>&1 || echo "[userland] WARN: netlib build failed (netstack_rs may not build)"
-  rm -rf "$NETLIB"; mkdir -p "$NETLIB"
-  find netlib/target/x86_64-unknown-none/release -name '*.rlib' -exec cp {} "$NETLIB/" \; 2>/dev/null || true
+# ---------------------------------------------------------------------------
+# Build all servers with CARGO (each server is its own crate in the workspace at
+# $SRV/Cargo.toml). Dependencies (libeasyrt/stdcompat/manifest/wayland) are path
+# deps; smoltcp/miniz_oxide resolve from netlib/vendor (offline). This gives real
+# per-crate isolation: a new server is just a new member crate, no edits here.
+# Optional EASY_SERVERS="a b c" builds only those (cargo -p); EASY_SKIP="x y" skips.
+# ---------------------------------------------------------------------------
+echo "[userland] building servers via cargo (workspace at $SRV)"
+export CARGO_NET_OFFLINE=true
+PKGS=()
+if [ -n "${EASY_SERVERS:-}" ]; then
+  for n in $EASY_SERVERS; do PKGS+=( -p "$n" ); done
+else
+  PKGS=( --workspace )
 fi
+SERVE_BUILD_ARGS=( )
+for n in ${EASY_SKIP:-}; do SERVE_BUILD_ARGS+=( --exclude "$n" ); done
 
-# Build each program in the servers repo. Its sources use include!("../../build/x_rpc.rs"),
-# and live at $SRV/<name>/src/main.rs, so RPC output goes to $SRV/build/.
+( cd "$SRV" && CARGO_NET_OFFLINE=true cargo build --release --offline "${PKGS[@]}" "${SERVE_BUILD_ARGS[@]}" ) \
+    2>&1 | grep -E "^(error|warning: unused|    Finished|   Compiling [a-z])" | tail -20 || true
+
+# Copy each produced bin to $OUT/<name>.elf for the strip/embed step below.
+BUILT=0; FAILED=""
+RELBIN="$SRV/target/x86_64-unknown-none/release"
 for d in "$SRV"/*/; do
   [ -f "$d/src/main.rs" ] || continue
   name="$(basename "$d")"
-  # easyemu_vmm_rs links an external libeasyemu_vmm rlib that build.sh does not
-  # produce; skip it so the rest of the userland builds cleanly.
-  if [ "$name" = "easyemu_vmm_rs" ]; then echo "[userland] skip $name (external rlib)"; continue; fi
-  echo "[userland] building $name"
-  EXTRA_NET=()
-  if [ "$name" = "netstack_rs" ] && [ -d "$NETLIB" ]; then
-    SMOLTCP_RLIB="$(ls "$NETLIB"/libsmoltcp-*.rlib 2>/dev/null | head -1)"
-    if [ -n "$SMOLTCP_RLIB" ]; then
-      EXTRA_NET=( -L "$NETLIB" --extern "smoltcp=$SMOLTCP_RLIB" )
-    fi
+  [ "$name" = "easyemu_vmm_rs" ] && { echo "[userland] skip $name (external rlib, excluded)"; continue; }
+  if [ -n "${EASY_SERVERS:-}" ] && [[ " $EASY_SERVERS " != *" $name "* ]]; then continue; fi
+  [[ " ${EASY_SKIP:-} " == *" $name "* ]] && continue
+  if [ -x "$RELBIN/$name" ]; then
+    cp "$RELBIN/$name" "$OUT/$name.elf"; BUILT=$((BUILT+1))
+  else
+    echo "[userland] WARN: $name not produced by cargo (build error?)" >&2; FAILED="$FAILED $name"
   fi
-  if [ "$name" = "sqfs_rs" ] && [ -d "$NETLIB" ]; then
-    MINIZ_RLIB="$(ls "$NETLIB"/libminiz_oxide-*.rlib 2>/dev/null | head -1)"
-    if [ -n "$MINIZ_RLIB" ]; then
-      EXTRA_NET=( -L "$NETLIB" --extern "miniz_oxide=$MINIZ_RLIB" )
-    fi
-  fi
-  rustc "${COMMON[@]}" --extern libeasyrt="$OUT/libeasyrt.rlib" \
-    --extern wayland="$OUT/libwayland.rlib" \
-    --extern manifest="$OUT/libmanifest.rlib" \
-    --extern stdcompat="$OUT/libstdcompat.rlib" \
-    "${EXTRA_NET[@]}" \
-    -C link-arg=-nostdlib \
-    -C link-arg=-static \
-    -C link-arg=-no-pie \
-    -C link-arg=--image-base=0x8000000000 \
-    -C link-arg=--build-id=none \
-    -o "$OUT/$name.elf" "$d/src/main.rs"
 done
-echo "[userland] done: $(ls "$OUT"/*.elf 2>/dev/null | wc -l) programs"
+echo "[userland] done: $BUILT programs built${FAILED:+ (FAILED:$FAILED)}"
 # Wrap each .elf as a linkable binary object (symbols _binary_build_<name>_elf_start/end).
 # STRIP first: these are embedded as data in the kernel image, and the unstripped
 # ELFs are ~700KB each almost entirely of debug sections (a stripped one is 1-7KB
