@@ -11,3 +11,8 @@
 
 # Cloned dependency repos (build-time only, never committed)
 /build/deps/
+
+# netlib (vendored smoltcp) build output
+/netlib/target/
+# manifest crate build output
+/manifest/target/

@@ -76,6 +76,19 @@ echo "[userland] building wayland protocol rlib (no_std, host-testable)"
 rustc "${COMMON[@]}" --crate-type=rlib --crate-name wayland \
   -o "$OUT/libwayland.rlib" wayland/src/lib.rs
 
+# Build the vendored network library (smoltcp + deps) to rlibs for the no_std
+# x86_64-unknown-none target. It is VENDORED (netlib/vendor) and built OFFLINE, so
+# the build never needs the network. The kernel has zero net code; netstack_rs is a
+# userspace TCP/IP service that links these rlibs.
+NETLIB="$OUT/netlib"
+if [ -d "netlib/vendor" ]; then
+  echo "[userland] building vendored netlib (smoltcp) -> $NETLIB"
+  ( cd netlib && CARGO_NET_OFFLINE=true cargo build --release --offline --target x86_64-unknown-none ) \
+      >/dev/null 2>&1 || echo "[userland] WARN: netlib build failed (netstack_rs may not build)"
+  rm -rf "$NETLIB"; mkdir -p "$NETLIB"
+  find netlib/target/x86_64-unknown-none/release -name '*.rlib' -exec cp {} "$NETLIB/" \; 2>/dev/null || true
+fi
+
 # Build each program in the servers repo. Its sources use include!("../../build/x_rpc.rs"),
 # and live at $SRV/<name>/src/main.rs, so RPC output goes to $SRV/build/.
 for d in "$SRV"/*/; do
@@ -85,10 +98,18 @@ for d in "$SRV"/*/; do
   # produce; skip it so the rest of the userland builds cleanly.
   if [ "$name" = "easyemu_vmm_rs" ]; then echo "[userland] skip $name (external rlib)"; continue; fi
   echo "[userland] building $name"
+  EXTRA_NET=()
+  if [ "$name" = "netstack_rs" ] && [ -d "$NETLIB" ]; then
+    SMOLTCP_RLIB="$(ls "$NETLIB"/libsmoltcp-*.rlib 2>/dev/null | head -1)"
+    if [ -n "$SMOLTCP_RLIB" ]; then
+      EXTRA_NET=( -L "$NETLIB" --extern "smoltcp=$SMOLTCP_RLIB" )
+    fi
+  fi
   rustc "${COMMON[@]}" --extern libeasyrt="$OUT/libeasyrt.rlib" \
     --extern wayland="$OUT/libwayland.rlib" \
     --extern manifest="$OUT/libmanifest.rlib" \
     --extern stdcompat="$OUT/libstdcompat.rlib" \
+    "${EXTRA_NET[@]}" \
     -C link-arg=-nostdlib \
     -C link-arg=-static \
     -C link-arg=-no-pie \

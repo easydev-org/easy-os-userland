@@ -58,6 +58,8 @@ impl CapNeed {
     pub const DEVICE_GPU: u32 = 1 << 5;
     /// A virtio-input device MMIO capability.
     pub const DEVICE_INPUT: u32 = 1 << 6;
+    /// A virtio-net device MMIO capability (plus its DMA pages, minted by init).
+    pub const DEVICE_NET: u32 = 1 << 8;
     /// init CREATES a fresh SharedPage and grants it (queue/event/config page).
     /// The per-service order of these bits fixes the (kind,nth) the service sees.
     pub const PAGE: u32 = 1 << 7;
@@ -105,6 +107,7 @@ pub mod role {
     pub const CLIENT: u32 = 4;     // a window client
     pub const FS: u32 = 5;         // filesystem server
     pub const BLK: u32 = 6;        // block driver
+    pub const NET: u32 = 7;        // virtio-net driver + smoltcp stack
 }
 
 /// Sentinel `elf_len` meaning "this service is a path, not an inline ELF". The

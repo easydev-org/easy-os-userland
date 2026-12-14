@@ -1,0 +1,17 @@
+[package]
+name = "easyos-netlib"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib"]
+path = "shim.rs"
+
+[dependencies]
+smoltcp = { version = "0.11", default-features = false, features = [
+  "medium-ethernet","proto-ipv4","socket-udp","socket-tcp","socket-icmp"
+] }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
