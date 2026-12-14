@@ -74,10 +74,19 @@ pub struct Service<'a> {
     /// Long-running service: init keeps it alive and never joins it (desktop).
     pub persist: bool,
     pub elf: &'a [u8],
+    /// If true, `name` is a filesystem PATH (e.g. "/bin/hello") that init must load
+    /// via the VFS server before spawning; `elf` is empty. If false, `elf` holds the
+    /// image inline (the original behaviour).
+    pub is_path: bool,
 }
 
 /// Flags word bits.
 const FLAG_PERSIST: u64 = 1 << 0;
+
+/// Sentinel `elf_len` meaning "this service is a path, not an inline ELF". The
+/// service `name` then holds the path. Chosen as u64::MAX so no real ELF length
+/// can collide with it (an inline image is bounded far below that).
+pub const PATH_MARKER: u64 = u64::MAX;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -132,15 +141,21 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let flags = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
 
-        let elf_len = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
+        let elf_raw = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
+        if elf_raw == PATH_MARKER {
+            // Path service: name is the path, no inline ELF follows.
+            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true });
+            continue;
+        }
+        let elf_len = elf_raw as usize;
         if off + align8(elf_len) > buf.len() {
             return Err(ParseError::BadLength);
         }
         let elf = &buf[off..off + elf_len];
         off += align8(elf_len);
 
-        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf });
+        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false });
     }
     Ok(n)
 }
@@ -211,6 +226,29 @@ impl<'a> Builder<'a> {
     }
     pub fn is_empty(&self) -> bool {
         self.off == 0
+    }
+
+    /// Append a service whose image is a FILESYSTEM PATH (loaded by init via the
+    /// VFS at boot) instead of inline ELF bytes. The path goes in the name field;
+    /// `elf_len` is written as PATH_MARKER.
+    pub fn add_path(&mut self, path: &[u8], need: CapNeed, persist: bool) -> Option<()> {
+        if path.len() > MAX_NAME {
+            return None;
+        }
+        let npad = align8(path.len());
+        self.ensure(8 + npad + 8 + 8 + 8)?;
+        self.write_u64(self.off, path.len() as u64)?;
+        self.off += 8;
+        self.buf[self.off..self.off + path.len()].copy_from_slice(path);
+        self.off += npad;
+        self.write_u64(self.off, need.0 as u64)?;
+        self.off += 8;
+        self.write_u64(self.off, if persist { FLAG_PERSIST } else { 0 })?;
+        self.off += 8;
+        self.write_u64(self.off, PATH_MARKER)?;
+        self.off += 8;
+        self.count += 1;
+        Some(())
     }
 }
 
@@ -292,5 +330,47 @@ mod tests {
         // header(24) + name_len(8) + name pad(8) + need(8) + flags(8) + elf_len(8) = 64
         let r = parse(&buf[..64], |_| {});
         assert!(r == Err(ParseError::TooShort) || r == Err(ParseError::BadLength), "got {:?}", r);
+    }
+
+    #[test]
+    fn path_service_roundtrip() {
+        let mut buf = sample_buf(1024);
+        {
+            let mut b = Builder::new(&mut buf, 2).unwrap();
+            b.add(b"inline", CapNeed(CapNeed::CLOCK), false, &[1u8, 2, 3, 4]).unwrap();
+            b.add_path(b"/bin/hello", CapNeed(CapNeed::PAGE), true).unwrap();
+        }
+        let mut seen: Vec<(Vec<u8>, bool, bool)> = Vec::new();
+        let n = parse(&buf, |s| seen.push((s.name.to_vec(), s.is_path, s.persist))).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(seen[0], (b"inline".to_vec(), false, false));
+        assert_eq!(seen[1], (b"/bin/hello".to_vec(), true, true));
+    }
+
+    #[test]
+    fn path_service_elf_is_empty() {
+        let mut buf = sample_buf(512);
+        { let mut b = Builder::new(&mut buf, 1).unwrap(); b.add_path(b"/srv/x", CapNeed(0), false).unwrap(); }
+        parse(&buf, |s| {
+            assert!(s.is_path);
+            assert_eq!(s.elf.len(), 0);
+            assert_eq!(s.name, b"/srv/x");
+        }).unwrap();
+    }
+
+    #[test]
+    fn marker_does_not_corrupt_following_inline() {
+        // A path entry followed by an inline entry must parse the inline ELF correctly
+        // (the marker branch must NOT consume any trailing bytes).
+        let mut buf = sample_buf(1024);
+        let elf = [7u8, 8, 9];
+        {
+            let mut b = Builder::new(&mut buf, 2).unwrap();
+            b.add_path(b"/a", CapNeed(0), false).unwrap();
+            b.add(b"b", CapNeed(0), false, &elf).unwrap();
+        }
+        let mut got_elf: Vec<u8> = Vec::new();
+        parse(&buf, |s| if !s.is_path { got_elf = s.elf.to_vec(); }).unwrap();
+        assert_eq!(got_elf, elf);
     }
 }
