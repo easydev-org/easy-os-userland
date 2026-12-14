@@ -75,7 +75,15 @@ def main(argv):
         placements.append((name, data, is_dir, cur))
         if not is_dir:
             cur += (len(data) + SECTOR - 1) // SECTOR
-    total = max(cur, data_start)
+    # Reserve free sectors after the last file so the volume can grow: a new file
+    # gets data_sector = high_water (the end of current data) on create, and its
+    # WRITE lands in this reserve. Without it a freshly-built image is exactly
+    # full and every create+write would run past the end of the block device.
+    try:
+        reserve = int(os.environ.get("EASY_RESERVE_SECTORS", "2048"))
+    except ValueError:
+        reserve = 2048
+    total = max(cur, data_start) + max(0, reserve)
 
     img = bytearray(total * SECTOR)
     img[0:8] = MAGIC
@@ -92,6 +100,7 @@ def main(argv):
     with open(out, "wb") as f:
         f.write(img)
     print(f"wrote {out}: {len(placements)} entries, {len(img)} bytes ({len(img)//SECTOR} sectors, data@ {data_start})")
+    print(f"free: {max(0, reserve)} sectors ({max(0, reserve)*SECTOR} bytes) reserved for growth")
     for name, data, is_dir, dsec in placements:
         print(f"  {'dir' if is_dir else str(len(data))+':':>8} {name}")
     return 0
