@@ -37,7 +37,7 @@ DRIVER_ALLOW = {
 }
 # Servers not yet migrated to IDL/easyrt serve loops (tracked for migration).
 LEGACY_ALLOW = {
-    "bootinit_rs", "init_rs", "desklaunch_rs", "servman_rs", "servman_test_rs",
+    "bootinit_rs", "init_rs", "servman_rs", "servman_test_rs",
     "minixfs_rs", "sqfs_rs", "sqboot", "sqtest_rs", "m2test_rs", "m3argv_rs",
     "switchctl_rs", "tcbtest_rs", "untypedtest_rs", "vspacetest_rs",
     "epobjcli_rs", "epobjsrv_rs", "capclient_rs", "capserver_rs",
