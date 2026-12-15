@@ -26,7 +26,13 @@
 //!     [need_mask]              (legacy bit flags, see CapNeed; usually 0)
 //!     [flags]                  (bit0 = persist)
 //!     [n_ifaces]
-//!     n_ifaces x [ (ty u32) | (arg u32)<<32 ]   (explicit typed interfaces)
+//!     n_ifaces x [ [name_len][name pad8][arg u64] ]   (NAMED typed interfaces)
+//!
+//! Interfaces are declared by STABLE NAME (e.g. `fs-open-send`, `disk-region`),
+//! not by an internal integer tag: a producer and consumer built at different
+//! times (any third party writing a server + a manifest) agree on the string, and
+//! an unknown name is a hard parse error instead of a silent misroute. The integer
+//! tags still exist as a Rust-side convenience, but never cross the wire.
 //!     [elf_len]                (PATH_MARKER => load from `path`)
 //!     [elf bytes padded to 8]  (absent for path services)
 //!
@@ -38,8 +44,11 @@
 
 /// Magic identifying a manifest buffer.
 pub const MAGIC: u64 = 0x4541_5359_4d46_5354;
-/// Supported manifest version.
-pub const VERSION: u64 = 3;
+/// Supported manifest version. v4 changed the interface wire encoding from numeric
+/// `(ty|arg)` tags to NAMED interfaces (`[name][arg]`) so that any third party can
+/// write a server/manifest without depending on our internal integer numbering —
+/// the name is the stable contract. Unknown names are a hard parse error.
+pub const VERSION: u64 = 4;
 /// Max services a manifest may declare.
 pub const MAX_SERVICES: usize = 16;
 /// Max name length.
@@ -123,6 +132,60 @@ pub mod iface {
 
 const fn i(ty: u16) -> Iface { Iface { ty, arg: 0 } }
 const fn ic(ty: u16, arg: u32) -> Iface { Iface { ty, arg } }
+
+/// Stable wire NAMES for the numeric interface tags. This is the CROSS-VERSION
+/// contract: the manifest on the wire carries these names, never the `u16` tags.
+/// A name must never change meaning; retired names stay reserved. `iface_name` /
+/// `iface_from_name` are the single source of truth both the parser and tools use,
+/// so a producer and consumer built at different times agree on a string, not on a
+/// fragile integer.
+pub const IFACE_NAMES: &[(&str, u16)] = &[
+    ("gpu-device",         iface::GPU_DEVICE),
+    ("framebuffer-rw",     iface::FRAMEBUFFER_RW),
+    ("display-notif-recv", iface::DISPLAY_NOTIF_RECV),
+    ("display-notif-send", iface::DISPLAY_NOTIF_SEND),
+    ("input-device",       iface::INPUT_DEVICE),
+    ("scratch-page-rw",    iface::SCRATCH_PAGE_RW),
+    ("input-cfg-page",     iface::INPUT_CFG_PAGE),
+    ("input-ring-rw",      iface::INPUT_RING_RW),
+    ("irq-notif-recv",     iface::IRQ_NOTIF_RECV),
+    ("input-notif-send",   iface::INPUT_NOTIF_SEND),
+    ("input-notif-recv",   iface::INPUT_NOTIF_RECV),
+    ("client-ep-send",     iface::CLIENT_EP_SEND),
+    ("client-ep-recv",     iface::CLIENT_EP_RECV),
+    ("net-device",         iface::NET_DEVICE),
+    ("tcp-req-send",       iface::TCP_REQ_SEND),
+    ("tcp-rep-recv",       iface::TCP_REP_RECV),
+    ("tcp-req-recv",       iface::TCP_REQ_RECV),
+    ("tcp-rep-send",       iface::TCP_REP_SEND),
+    ("fs-ctl-page-rw",     iface::FS_CTL_PAGE_RW),
+    ("fs-open-send",       iface::FS_OPEN_SEND),
+    ("guest-ram-region",   iface::GUEST_RAM_REGION),
+    ("disk-region",        iface::DISK_REGION),
+];
+
+/// The stable wire name for a numeric interface tag (or "?" if unknown).
+pub fn iface_name(ty: u16) -> &'static str {
+    let mut k = 0usize;
+    while k < IFACE_NAMES.len() {
+        if IFACE_NAMES[k].1 == ty { return IFACE_NAMES[k].0; }
+        k += 1;
+    }
+    "?"
+}
+
+/// Resolve a wire interface name to its numeric tag. `None` = unknown name, which
+/// `parse` treats as a hard error (a manifest declaring a capability init does not
+/// implement must fail loudly, not silently misroute).
+pub fn iface_from_name(name: &[u8]) -> Option<u16> {
+    let mut k = 0usize;
+    while k < IFACE_NAMES.len() {
+        let n = IFACE_NAMES[k].0.as_bytes();
+        if n.len() == name.len() && n == name { return Some(IFACE_NAMES[k].1); }
+        k += 1;
+    }
+    None
+}
 
 /// Named interface bundles — the seL4-capDL/Genode-style "what this component is
 /// wired to", expressed as an explicit interface list (NOT an integer role).
@@ -231,8 +294,8 @@ pub const fn ep_nth(list: &[Iface], ty: u16) -> usize {
 }
 
 /// A borrowed, allocation-free view over a service's declared interfaces on the
-/// wire (packed as `u64` = `ty | arg<<32`). Decoded lazily from bytes so there is
-/// no alignment requirement on the manifest buffer.
+/// wire (v4): each interface entry is `[name_len u64][name bytes pad8][arg u64]`.
+/// Decoded lazily from bytes (no alignment requirement on the manifest buffer).
 #[derive(Clone, Copy, Debug)]
 pub struct Ifaces<'a> {
     raw: &'a [u8],
@@ -242,14 +305,46 @@ pub struct Ifaces<'a> {
 impl<'a> Ifaces<'a> {
     pub fn len(&self) -> usize { self.n }
     pub fn is_empty(&self) -> bool { self.n == 0 }
+    /// Decode the i-th v4 interface entry by walking the name records. Returns the
+    /// resolved `Iface` (tag + arg) or None if out of range / malformed. An unknown
+    /// name yields None here; `parse` pre-validates names so callers only ever see
+    /// resolved entries.
     pub fn get(&self, i: usize) -> Option<Iface> {
         if i >= self.n { return None; }
-        let o = i * 8;
-        if o + 8 > self.raw.len() { return None; }
-        let mut a = [0u8; 8];
-        a.copy_from_slice(&self.raw[o..o + 8]);
-        let w = u64::from_le_bytes(a);
-        Some(Iface { ty: (w & 0xffff) as u16, arg: (w >> 32) as u32 })
+        let mut off = 0usize;
+        let mut k = 0usize;
+        while k < self.n {
+            let nl = u64::from_le_bytes(self.raw.get(off..off + 8)?.try_into().ok()?) as usize;
+            off += 8;
+            let nend = off + nl;
+            let name = self.raw.get(off..nend)?;
+            off += align8(nl);
+            let arg = u64::from_le_bytes(self.raw.get(off..off + 8)?.try_into().ok()?) as u32;
+            off += 8;
+            if k == i {
+                let ty = iface_from_name(name)?;
+                return Some(Iface { ty, arg });
+            }
+            k += 1;
+        }
+        None
+    }
+    /// The raw name bytes of the i-th entry (for diagnostics / round-tripping).
+    pub fn name_at(&self, i: usize) -> Option<&'a [u8]> {
+        if i >= self.n { return None; }
+        let mut off = 0usize;
+        let mut k = 0usize;
+        while k < self.n {
+            let nl = u64::from_le_bytes(self.raw.get(off..off + 8)?.try_into().ok()?) as usize;
+            off += 8;
+            let nend = off + nl;
+            let name = self.raw.get(off..nend)?;
+            off += align8(nl);
+            off += 8; // arg
+            if k == i { return Some(name); }
+            k += 1;
+        }
+        None
     }
 }
 
@@ -303,6 +398,8 @@ pub enum ParseError {
     BadVersion,
     TooManyServices,
     BadLength,
+    /// A v4 interface entry named a capability this build does not implement.
+    UnknownIface,
 }
 
 fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
@@ -357,14 +454,35 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let flags = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
 
-        // Explicit interface list.
+        // Explicit interface list (v4: NAMED entries).
         let n_if = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
         off += 8;
-        if n_if > MAX_IFACES || off + n_if * 8 > buf.len() {
+        if n_if > MAX_IFACES {
             return Err(ParseError::BadLength);
         }
-        let ifaces = Ifaces { raw: &buf[off..off + n_if * 8], n: n_if };
-        off += n_if * 8;
+        // Walk the v4 entries to find the byte span and validate every name.
+        let if_start = off;
+        let mut k = 0usize;
+        while k < n_if {
+            let nl = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
+            off += 8;
+            if nl > MAX_NAME || off + align8(nl) > buf.len() {
+                return Err(ParseError::BadLength);
+            }
+            let name = &buf[off..off + nl];
+            if iface_from_name(name).is_none() {
+                // A name init does not implement: fail loudly (never silently drop
+                // or misroute a third-party component's capability request).
+                return Err(ParseError::UnknownIface);
+            }
+            off += align8(nl);
+            off += 8; // arg word
+            if off > buf.len() {
+                return Err(ParseError::BadLength);
+            }
+            k += 1;
+        }
+        let ifaces = Ifaces { raw: &buf[if_start..off], n: n_if };
 
         let elf_raw = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
@@ -417,13 +535,29 @@ impl<'a> Builder<'a> {
     fn ensure(&self, n: usize) -> Option<()> {
         if self.off + n <= self.buf.len() { Some(()) } else { None }
     }
+    /// Bytes a v4 interface list occupies on the wire: 8 (count) + per entry
+    /// (8 name_len + align8(name) + 8 arg).
+    fn ifaces_wire_len(ifaces: &[Iface]) -> usize {
+        let mut n = 8usize;
+        for it in ifaces {
+            let l = iface_name(it.ty).len();
+            n += 8 + align8(l) + 8;
+        }
+        n
+    }
     fn write_ifaces(&mut self, ifaces: &[Iface]) -> Option<()> {
         if ifaces.len() > MAX_IFACES { return None; }
         self.write_u64(self.off, ifaces.len() as u64)?;
         self.off += 8;
         for it in ifaces {
-            let w = (it.ty as u64) | ((it.arg as u64) << 32);
-            self.write_u64(self.off, w)?;
+            let name = iface_name(it.ty).as_bytes();
+            self.write_u64(self.off, name.len() as u64)?;
+            self.off += 8;
+            let npad = align8(name.len());
+            if self.off + npad > self.buf.len() { return None; }
+            self.buf[self.off..self.off + name.len()].copy_from_slice(name);
+            self.off += npad;
+            self.write_u64(self.off, it.arg as u64)?;
             self.off += 8;
         }
         Some(())
@@ -434,7 +568,7 @@ impl<'a> Builder<'a> {
         if name.len() > MAX_NAME { return None; }
         let npad = align8(name.len());
         let epad = align8(elf.len());
-        self.ensure(8 + npad + 8 + 8 + 8 + 8 + ifaces.len() * 8 + 8 + epad)?;
+        self.ensure(8 + npad + 8 + 8 + 8 + Self::ifaces_wire_len(ifaces) + 8 + epad)?;
         self.write_u64(self.off, name.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + name.len()].copy_from_slice(name);
@@ -473,7 +607,7 @@ impl<'a> Builder<'a> {
         if name.len() > MAX_NAME || path.len() > MAX_NAME { return None; }
         let npad = align8(name.len());
         let ppad = align8(path.len());
-        self.ensure(8 + npad + 8 + ppad + 8 + 8 + 8 + ifaces.len() * 8 + 8)?;
+        self.ensure(8 + npad + 8 + ppad + 8 + 8 + Self::ifaces_wire_len(ifaces) + 8)?;
         self.write_u64(self.off, name.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + name.len()].copy_from_slice(name);
@@ -634,5 +768,39 @@ mod tests {
         let mut got_elf: Vec<u8> = Vec::new();
         parse(&buf, |s| if !s.is_path { got_elf = s.elf.to_vec(); }).unwrap();
         assert_eq!(got_elf, elf);
+    }
+
+    #[test]
+    fn unknown_iface_name_rejected() {
+        // Build a manifest, then corrupt the first interface NAME to a name no
+        // build implements. parse() must fail loudly (UnknownIface), not silently
+        // drop or misroute it — the third-party cross-version safety guarantee.
+        let mut buf = sample_buf(4096);
+        {
+            let mut b = Builder::new(&mut buf, 1).unwrap();
+            b.add_named_ifaces(b"v", b"/bin/v", CapNeed(0), true, preset::VMM).unwrap();
+        }
+        // Locate the first iface name: after header(24) + name(8+pad)+path(8+pad)
+        // + need(8)+flags(8)+n_ifaces(8)+name_len(8). Walk like parse does.
+        let name_len = u64::from_le_bytes(buf[24..32].try_into().unwrap()) as usize;
+        let mut off = 32 + align8(name_len);
+        let plen = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as usize;
+        off += 8 + align8(plen) + 8 + 8; // path, need, flags
+        off += 8; // n_ifaces
+        let ilen = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as usize;
+        off += 8; // name_len
+        // Overwrite the first name byte with something that breaks the match.
+        buf[off] = b'Z';
+        assert_eq!(parse(&buf, |_| {}), Err(ParseError::UnknownIface));
+        let _ = ilen;
+    }
+
+    #[test]
+    fn iface_name_roundtrips_all() {
+        // Every tag has a name and resolves back to itself.
+        for &(nm, ty) in IFACE_NAMES {
+            assert_eq!(iface_from_name(nm.as_bytes()), Some(ty));
+            assert_eq!(iface_name(ty), nm);
+        }
     }
 }
