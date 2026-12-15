@@ -44,11 +44,11 @@
 
 /// Magic identifying a manifest buffer.
 pub const MAGIC: u64 = 0x4541_5359_4d46_5354;
-/// Supported manifest version. v4 changed the interface wire encoding from numeric
-/// `(ty|arg)` tags to NAMED interfaces (`[name][arg]`) so that any third party can
-/// write a server/manifest without depending on our internal integer numbering —
-/// the name is the stable contract. Unknown names are a hard parse error.
-pub const VERSION: u64 = 4;
+/// Supported manifest version. v5 adds NAMED service-session routing (each service
+/// may list `provides` and `wants` names) so any two components interconnect BY
+/// NAME without init interpreting their protocol — the Genode `<provides>`/`<route>`
+/// model, enabling arbitrary third-party servers and a NixOS-style declared system.
+pub const VERSION: u64 = 5;
 /// Max services a manifest may declare.
 pub const MAX_SERVICES: usize = 16;
 /// Max name length.
@@ -383,6 +383,51 @@ pub struct Service<'a> {
     /// The EXACT typed interfaces this service declared (replaces the old integer
     /// "role"). init wires precisely these, in order.
     pub ifaces: Ifaces<'a>,
+    /// v5: service NAMES this component PROVIDES as a session (B-class). init
+    /// mints a session endpoint pair for each and registers it under the name, so
+    /// any consumer can be wired to it BY NAME — init never interprets the protocol.
+    pub provides: Names<'a>,
+    /// v5: service NAMES this component WANTS to connect to (B-class). init grants
+    /// it the provider's session endpoint, by name. Producers and consumers need
+    /// not be built together; the name is the only shared contract.
+    pub wants: Names<'a>,
+}
+
+/// A lazily-decoded list of v5 NAME entries on the wire: `[count u64]` then per
+/// entry `[len u64][bytes pad8]`. Used for `provides` / `wants` (service-session
+/// routing by name).
+#[derive(Clone, Copy, Debug)]
+pub struct Names<'a> {
+    raw: &'a [u8],
+    n: usize,
+}
+impl<'a> Names<'a> {
+    pub fn len(&self) -> usize { self.n }
+    pub fn is_empty(&self) -> bool { self.n == 0 }
+    pub fn get(&self, i: usize) -> Option<&'a [u8]> {
+        if i >= self.n { return None; }
+        let mut off = 0usize;
+        let mut k = 0usize;
+        while k < self.n {
+            let l = u64::from_le_bytes(self.raw.get(off..off + 8)?.try_into().ok()?) as usize;
+            off += 8;
+            let name = self.raw.get(off..off + l)?;
+            off += align8(l);
+            if k == i { return Some(name); }
+            k += 1;
+        }
+        None
+    }
+    pub fn iter(&self) -> NamesIter<'a> { NamesIter { names: *self, i: 0 } }
+}
+pub struct NamesIter<'a> { names: Names<'a>, i: usize }
+impl<'a> Iterator for NamesIter<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let v = self.names.get(self.i);
+        if v.is_some() { self.i += 1; }
+        v
+    }
 }
 
 /// Flags word bits.
@@ -484,10 +529,15 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         }
         let ifaces = Ifaces { raw: &buf[if_start..off], n: n_if };
 
+        // v5: provides / wants name lists (B-class session routing).
+        let (provides, off2) = read_names(buf, off)?;
+        let (wants, off3) = read_names(buf, off2)?;
+        off = off3;
+
         let elf_raw = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
         if elf_raw == PATH_MARKER {
-            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true, path, ifaces });
+            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true, path, ifaces, provides, wants });
             continue;
         }
         let elf_len = elf_raw as usize;
@@ -497,9 +547,31 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let elf = &buf[off..off + elf_len];
         off += align8(elf_len);
 
-        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, path: &[], ifaces });
+        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, path: &[], ifaces, provides, wants });
     }
     Ok(n)
+}
+
+/// Read a v5 Names list at `off`: `[count u64]` then per entry `[len][bytes pad8]`.
+/// Returns the decoded view and the offset just past it.
+fn read_names(buf: &[u8], mut off: usize) -> Result<(Names<'_>, usize), ParseError> {
+    let n = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
+    off += 8;
+    if n > MAX_IFACES {
+        return Err(ParseError::BadLength);
+    }
+    let start = off;
+    let mut k = 0usize;
+    while k < n {
+        let l = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
+        off += 8;
+        if l > MAX_NAME || off + align8(l) > buf.len() {
+            return Err(ParseError::BadLength);
+        }
+        off += align8(l);
+        k += 1;
+    }
+    Ok((Names { raw: &buf[start..off], n }, off))
 }
 
 /// Builder for producing a manifest buffer (used by tools/tests).
@@ -562,13 +634,38 @@ impl<'a> Builder<'a> {
         }
         Some(())
     }
+    fn names_wire_len(names: &[&[u8]]) -> usize {
+        let mut n = 8usize;
+        for nm in names { n += 8 + align8(nm.len()); }
+        n
+    }
+    fn write_names(&mut self, names: &[&[u8]]) -> Option<()> {
+        if names.len() > MAX_IFACES { return None; }
+        self.write_u64(self.off, names.len() as u64)?;
+        self.off += 8;
+        for nm in names {
+            self.write_u64(self.off, nm.len() as u64)?;
+            self.off += 8;
+            let npad = align8(nm.len());
+            if self.off + npad > self.buf.len() { return None; }
+            self.buf[self.off..self.off + nm.len()].copy_from_slice(nm);
+            self.off += npad;
+        }
+        Some(())
+    }
 
     /// Append an inline-ELF service with an explicit interface list.
     pub fn add_ifaces(&mut self, name: &[u8], need: CapNeed, persist: bool, elf: &[u8], ifaces: &[Iface]) -> Option<()> {
+        self.add_ifaces_full(name, need, persist, elf, ifaces, &[], &[])
+    }
+
+    /// v5: inline-ELF service with interfaces AND named provides/wants.
+    pub fn add_ifaces_full(&mut self, name: &[u8], need: CapNeed, persist: bool, elf: &[u8], ifaces: &[Iface], provides: &[&[u8]], wants: &[&[u8]]) -> Option<()> {
         if name.len() > MAX_NAME { return None; }
         let npad = align8(name.len());
         let epad = align8(elf.len());
-        self.ensure(8 + npad + 8 + 8 + 8 + Self::ifaces_wire_len(ifaces) + 8 + epad)?;
+        self.ensure(8 + npad + 8 + 8 + 8 + Self::ifaces_wire_len(ifaces)
+                    + Self::names_wire_len(provides) + Self::names_wire_len(wants) + 8 + epad)?;
         self.write_u64(self.off, name.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + name.len()].copy_from_slice(name);
@@ -580,6 +677,8 @@ impl<'a> Builder<'a> {
         self.write_u64(self.off, if persist { FLAG_PERSIST } else { 0 })?;
         self.off += 8;
         self.write_ifaces(ifaces)?;
+        self.write_names(provides)?;
+        self.write_names(wants)?;
         self.write_u64(self.off, elf.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + elf.len()].copy_from_slice(elf);
@@ -604,10 +703,16 @@ impl<'a> Builder<'a> {
     /// Add a service whose image is a FILESYSTEM PATH (loaded by init via the VFS
     /// at boot) with an explicit interface list. `name` is the logical identity.
     pub fn add_named_ifaces(&mut self, name: &[u8], path: &[u8], need: CapNeed, persist: bool, ifaces: &[Iface]) -> Option<()> {
+        self.add_named_ifaces_full(name, path, need, persist, ifaces, &[], &[])
+    }
+
+    /// v5: path service with interfaces AND named provides/wants.
+    pub fn add_named_ifaces_full(&mut self, name: &[u8], path: &[u8], need: CapNeed, persist: bool, ifaces: &[Iface], provides: &[&[u8]], wants: &[&[u8]]) -> Option<()> {
         if name.len() > MAX_NAME || path.len() > MAX_NAME { return None; }
         let npad = align8(name.len());
         let ppad = align8(path.len());
-        self.ensure(8 + npad + 8 + ppad + 8 + 8 + Self::ifaces_wire_len(ifaces) + 8)?;
+        self.ensure(8 + npad + 8 + ppad + 8 + 8 + Self::ifaces_wire_len(ifaces)
+                    + Self::names_wire_len(provides) + Self::names_wire_len(wants) + 8)?;
         self.write_u64(self.off, name.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + name.len()].copy_from_slice(name);
@@ -621,6 +726,8 @@ impl<'a> Builder<'a> {
         self.write_u64(self.off, if persist { FLAG_PERSIST } else { 0 })?;
         self.off += 8;
         self.write_ifaces(ifaces)?;
+        self.write_names(provides)?;
+        self.write_names(wants)?;
         self.write_u64(self.off, PATH_MARKER)?;
         self.off += 8;
         self.count += 1;
