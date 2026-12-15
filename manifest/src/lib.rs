@@ -188,16 +188,16 @@ pub mod endpoint {
     pub const BLK_REQ: usize = 0;
     pub const BLK_REP: usize = 1;
 
-    /// fs server (sqfs/minixfs): granted [fs_req, fs_rep, blk_req, blk_rep].
-    pub const FS_REQ: usize = 0;
-    pub const FS_REP: usize = 1;
-    pub const FS_BLK_REQ: usize = 2;
-    pub const FS_BLK_REP: usize = 3;
+    /// fs server (sqfs/minixfs): granted [fs_open, blk_req, blk_rep]. The fs server
+    /// serves per-client SESSIONS on `FS_REQ` (its OPEN endpoint); it talks to the
+    /// block driver on FS_BLK_REQ/FO_BLK_REP.
+    pub const FS_REQ: usize = 0;      // fs OPEN/session endpoint
+    pub const FS_BLK_REQ: usize = 1;
+    pub const FS_BLK_REP: usize = 2;
 
-    /// init: granted [fs_req, fs_rep, ctl] by bootinit.
-    pub const INIT_FS_REQ: usize = 0;
-    pub const INIT_FS_REP: usize = 1;
-    pub const INIT_CTL: usize = 2;
+    /// init: granted [fs_open, ctl] by bootinit.
+    pub const INIT_FS_REQ: usize = 0; // fs OPEN endpoint (init opens one session)
+    pub const INIT_CTL: usize = 1;
 
     /// switchctl CLI: granted [ctl].
     pub const CTL: usize = 0;
