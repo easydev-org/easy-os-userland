@@ -169,7 +169,7 @@ pub const IFACE_NAMES: &[(&str, u16)] = &[
 ];
 
 /// The stable wire name for a numeric interface tag (or "?" if unknown).
-pub fn iface_name(ty: u16) -> &'static str {
+pub const fn iface_name(ty: u16) -> &'static str {
     let mut k = 0usize;
     while k < IFACE_NAMES.len() {
         if IFACE_NAMES[k].1 == ty { return IFACE_NAMES[k].0; }
@@ -246,69 +246,42 @@ pub const fn is_endpoint_iface(ty: u16) -> bool {
 /// grant order and the read order come from one place. bootinit asserts it grants
 /// in exactly this order (loud failure instead of a silent misroute).
 pub mod endpoint {
-    /// A capability-ORDINAL: which Endpoint capability (of this service's granted
-    /// set, in order) to use. Typed name, not a bare `usize`, so a service author
-    /// never writes a raw `find_endpoint_nth(0)` — `ep_nth`/these constants are the
-    /// only constructors. The value is still an index under the hood (a capability
-    /// system needs an ordinal; seL4's CPtr is the same idea), but plain integer
-    /// arithmetic cannot forge one.
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub struct Ord(pub(crate) usize);
-    impl Ord {
-        /// The underlying ordinal, for the runtime primitive only.
-        pub const fn index(self) -> usize { self.0 }
-    }
+    // Capabilities are resolved BY NAME, not by ordinal. These are the stable NAME
+    // constants bootinit/init tag grants with; a service looks its endpoint up with
+    // `e::endpoint_named(REQ)`. Names are matched within one process's cap table, so
+    // the same name on different sides of a session (different processes) is fine.
 
-    /// Pairwise request/reply session (a client<->server or driver<->server pair):
-    /// ordinal 0 is the request endpoint, 1 the reply endpoint.
-    pub const REQ: Ord = Ord(0);
-    pub const REP: Ord = Ord(1);
+    /// Pairwise request/reply session (client<->server or driver<->server).
+    pub const REQ: &[u8] = b"req";
+    pub const REP: &[u8] = b"rep";
 
-    /// virtio-blk driver: [req, rep] granted by bootinit, in this order.
-    pub const BLK_REQ: Ord = Ord(0);
-    pub const BLK_REP: Ord = Ord(1);
+    /// virtio-blk driver request/reply (granted by bootinit).
+    pub const BLK_REQ: &[u8] = b"blk-req";
+    pub const BLK_REP: &[u8] = b"blk-rep";
 
-    /// fs server (sqfs/minixfs): granted [fs_open, blk_req, blk_rep]. The fs server
-    /// serves per-client SESSIONS on `FS_REQ` (its OPEN endpoint); it talks to the
-    /// block driver on `FS_BLK_REQ`/`FS_BLK_REP`.
-    pub const FS_REQ: Ord = Ord(0);      // fs OPEN/session endpoint
-    pub const FS_BLK_REQ: Ord = Ord(1);
-    pub const FS_BLK_REP: Ord = Ord(2);
+    /// fs server: its OPEN/session endpoint (serves clients) + block-driver pair.
+    pub const FS_REQ: &[u8] = b"fs-open";
+    pub const FS_BLK_REQ: &[u8] = b"blk-req";
+    pub const FS_BLK_REP: &[u8] = b"blk-rep";
 
-    /// init: granted [fs_open, ctl] by bootinit.
-    pub const INIT_FS_REQ: Ord = Ord(0); // fs OPEN endpoint (init opens one session)
-    pub const INIT_CTL: Ord = Ord(1);
+    /// init: fs OPEN endpoint (SEND) + control endpoint (RECV).
+    pub const INIT_FS_REQ: &[u8] = b"fs-open";
+    pub const INIT_CTL: &[u8] = b"init-ctl";
 
-    /// switchctl CLI: granted [ctl].
-    pub const CTL: Ord = Ord(0);
+    /// switchctl CLI: control endpoint.
+    pub const CTL: &[u8] = b"init-ctl";
 }
 
-/// The typed ORDINAL of interface `ty` **among the endpoint-kind ifaces** of `list`
-/// — the capability index a service uses to resolve that endpoint.
-///
-/// This is the seL4-capDL-style fix for hand-coded numeric endpoint indices: the
-/// service names the interface it wants, and the ordinal is DERIVED from the same
-/// preset list init grants from — there is no second place to keep in sync, and the
-/// result is a typed [`endpoint::Ord`], not a bare integer.
-///
-/// Compile-time safety: use it in a `const` (e.g. `const N: endpoint::Ord =
-/// ep_nth(preset::FETCH, iface::FS_OPEN_SEND)`). If `ty` is not an endpoint-kind
-/// iface of `list`, this panics at const-eval -> a COMPILE ERROR, so a service
-/// that references an interface its preset does not provide fails to build rather
-/// than silently hitting the wrong endpoint at runtime.
-pub const fn ep_nth(list: &[Iface], ty: u16) -> endpoint::Ord {
-    let mut k = 0usize;
-    let mut i = 0usize;
-    while i < list.len() {
-        if is_endpoint_iface(list[i].ty) {
-            if list[i].ty == ty {
-                return endpoint::Ord(k);
-            }
-            k += 1;
-        }
-        i += 1;
+/// The wire NAME (a `&'static str`) of interface `ty` — what a service passes to
+/// `e::endpoint_named(...)` to resolve that endpoint. Because capability lookup is by
+/// NAME, the grant ORDER does not matter: adding/removing/reordering interfaces never
+/// renames another. If `ty` is not an endpoint-kind iface, this panics at const-eval
+/// (a COMPILE ERROR), so a service cannot ask for an endpoint its preset does not grant.
+pub const fn ep_name(ty: u16) -> &'static str {
+    if !is_endpoint_iface(ty) {
+        panic!("ep_name: interface is not an endpoint-kind entry");
     }
-    panic!("ep_nth: interface is not an endpoint-kind entry of this preset")
+    iface_name(ty)
 }
 
 /// A borrowed, allocation-free view over a service's declared interfaces on the
@@ -767,22 +740,13 @@ mod tests {
     }
 
     #[test]
-    fn ep_nth_derives_from_preset() {
+    fn ep_name_is_stable_regardless_of_order() {
         use crate::iface as I;
-        // FETCH = [TCP_REQ_SEND, TCP_REP_RECV, FS_CTL_PAGE_RW, FS_OPEN_SEND]
-        // endpoint-kind ordinals: TCP_REQ_SEND=0, TCP_REP_RECV=1, FS_OPEN_SEND=2
-        assert_eq!(ep_nth(preset::FETCH, I::TCP_REQ_SEND).index(), 0);
-        assert_eq!(ep_nth(preset::FETCH, I::TCP_REP_RECV).index(), 1);
-        assert_eq!(ep_nth(preset::FETCH, I::FS_OPEN_SEND).index(), 2);
-        // NET = [NET_DEVICE, SCRATCH_PAGE_RW x4, TCP_REQ_RECV, TCP_REP_SEND]
-        // NET_DEVICE/SCRATCH are non-endpoint -> TCP_REQ_RECV=0, TCP_REP_SEND=1
-        assert_eq!(ep_nth(preset::NET, I::TCP_REQ_RECV).index(), 0);
-        assert_eq!(ep_nth(preset::NET, I::TCP_REP_SEND).index(), 1);
-        // VMM = [GUEST_RAM_REGION, DISK_REGION, FS_CTL_PAGE_RW, FS_OPEN_SEND]
-        assert_eq!(ep_nth(preset::VMM, I::FS_OPEN_SEND).index(), 0);
-        // NETCLIENT = [TCP_REQ_SEND, TCP_REP_RECV]
-        assert_eq!(ep_nth(preset::NETCLIENT, I::TCP_REQ_SEND).index(), 0);
-        assert_eq!(ep_nth(preset::NETCLIENT, I::TCP_REP_RECV).index(), 1);
+        assert_eq!(ep_name(I::TCP_REQ_SEND), "tcp-req-send");
+        assert_eq!(ep_name(I::TCP_REP_RECV), "tcp-rep-recv");
+        assert_eq!(ep_name(I::FS_OPEN_SEND), "fs-open-send");
+        assert_eq!(ep_name(I::TCP_REQ_RECV), "tcp-req-recv");
+        assert_eq!(ep_name(I::TCP_REP_SEND), "tcp-rep-send");
     }
 
     #[test]
