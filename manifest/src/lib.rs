@@ -16,14 +16,14 @@
 //! provides named bundles (e.g. `preset::NET`) as a convenience for callers/tools,
 //! but the manifest itself always carries the explicit interface list.
 //!
-//! Wire format v3 (all little-endian u64 words, then raw ELF bytes):
+//! Wire format (interface v0.1): all little-endian u64 words, then raw ELF bytes):
 //!   [0] magic  = 0x4541_5359_4d46_5354 ("EASYMFST")
 //!   [1] version = 3
 //!   [2] n_services
 //!   then n_services x service record:
 //!     [name_len][name bytes padded to 8]
 //!     [path_len][path bytes padded to 8]   (path == where the image lives)
-//!     [need_mask]              (legacy bit flags, see CapNeed; usually 0)
+//!     [need_mask]              (simple bit-flag needs, see CapNeed; usually 0)
 //!     [flags]                  (bit0 = persist)
 //!     [n_ifaces]
 //!     n_ifaces x [ [name_len][name pad8][arg u64] ]   (NAMED typed interfaces)
@@ -44,11 +44,15 @@
 
 /// Magic identifying a manifest buffer.
 pub const MAGIC: u64 = 0x4541_5359_4d46_5354;
-/// Supported manifest version. v5 adds NAMED service-session routing (each service
-/// may list `provides` and `wants` names) so any two components interconnect BY
-/// NAME without init interpreting their protocol — the Genode `<provides>`/`<route>`
-/// model, enabling arbitrary third-party servers and a NixOS-style declared system.
-pub const VERSION: u64 = 5;
+/// Human-facing interface version. The manifest wire format carries `VERSION` (a
+/// u64) in its header; this string is the label for THAT contract. Bump both
+/// together when the wire changes.
+pub const VERSION_STR: &str = "0.1";
+/// Supported manifest wire version. (Interface v0.1.) Each service is named, lists
+/// its NAMED capability interfaces, and may declare `provides`/`wants` service
+/// session names so any two components interconnect BY NAME without init
+/// interpreting their protocol — the Genode `<provides>`/`<route>` model.
+pub const VERSION: u64 = 1;
 /// Max services a manifest may declare.
 pub const MAX_SERVICES: usize = 16;
 /// Max name length.
@@ -56,8 +60,8 @@ pub const MAX_NAME: usize = 31;
 /// Max interfaces one service may declare.
 pub const MAX_IFACES: usize = 32;
 
-/// Capability kinds a service may declare it needs (legacy bit flags; kept for
-/// simple non-interface needs like the clock page). Most services declare their
+/// Capability kinds a service may declare via simple bit flags (a shorthand for
+/// non-interface needs like the clock page; most services declare their
 /// needs as explicit `iface`s instead.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CapNeed(pub u32);
@@ -123,7 +127,7 @@ pub mod iface {
     pub const TCP_REQ_RECV: u16 = 17;       // netstack server: request (RECV)
     pub const TCP_REP_SEND: u16 = 18;       // netstack server: reply (SEND)
     // Filesystem channel (control page + req/rep endpoints)
-    pub const FS_CTL_PAGE_RW: u16 = 19;     // fs control page (RW, legacy ctl)
+    pub const FS_CTL_PAGE_RW: u16 = 19;     // fs control page (RW; fs session control page)
     pub const FS_OPEN_SEND: u16 = 20;       // fs client: OPEN-session endpoint (SEND)
     // Hypervisor
     pub const GUEST_RAM_REGION: u16 = 22;   // guest RAM region (RW)
@@ -294,7 +298,7 @@ pub const fn ep_nth(list: &[Iface], ty: u16) -> usize {
 }
 
 /// A borrowed, allocation-free view over a service's declared interfaces on the
-/// wire (v4): each interface entry is `[name_len u64][name bytes pad8][arg u64]`.
+/// wire (interface v0.1): each interface entry is `[name_len u64][name bytes pad8][arg u64]`.
 /// Decoded lazily from bytes (no alignment requirement on the manifest buffer).
 #[derive(Clone, Copy, Debug)]
 pub struct Ifaces<'a> {
@@ -305,7 +309,7 @@ pub struct Ifaces<'a> {
 impl<'a> Ifaces<'a> {
     pub fn len(&self) -> usize { self.n }
     pub fn is_empty(&self) -> bool { self.n == 0 }
-    /// Decode the i-th v4 interface entry by walking the name records. Returns the
+    /// Decode the i-th interface entry by walking the name records. Returns the
     /// resolved `Iface` (tag + arg) or None if out of range / malformed. An unknown
     /// name yields None here; `parse` pre-validates names so callers only ever see
     /// resolved entries.
@@ -383,17 +387,17 @@ pub struct Service<'a> {
     /// The EXACT typed interfaces this service declared (replaces the old integer
     /// "role"). init wires precisely these, in order.
     pub ifaces: Ifaces<'a>,
-    /// v5: service NAMES this component PROVIDES as a session (B-class). init
+    /// Service NAMES this component PROVIDES as a session (B-class). init
     /// mints a session endpoint pair for each and registers it under the name, so
     /// any consumer can be wired to it BY NAME — init never interprets the protocol.
     pub provides: Names<'a>,
-    /// v5: service NAMES this component WANTS to connect to (B-class). init grants
+    /// Service NAMES this component WANTS to connect to (B-class). init grants
     /// it the provider's session endpoint, by name. Producers and consumers need
     /// not be built together; the name is the only shared contract.
     pub wants: Names<'a>,
 }
 
-/// A lazily-decoded list of v5 NAME entries on the wire: `[count u64]` then per
+/// A lazily-decoded list of NAME entries on the wire: `[count u64]` then per
 /// entry `[len u64][bytes pad8]`. Used for `provides` / `wants` (service-session
 /// routing by name).
 #[derive(Clone, Copy, Debug)]
@@ -443,7 +447,7 @@ pub enum ParseError {
     BadVersion,
     TooManyServices,
     BadLength,
-    /// A v4 interface entry named a capability this build does not implement.
+    /// A interface entry named a capability this build does not implement.
     UnknownIface,
 }
 
@@ -499,13 +503,13 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let flags = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
 
-        // Explicit interface list (v4: NAMED entries).
+        // Explicit interface list (NAMED entries).
         let n_if = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
         off += 8;
         if n_if > MAX_IFACES {
             return Err(ParseError::BadLength);
         }
-        // Walk the v4 entries to find the byte span and validate every name.
+        // Walk the entries to find the byte span and validate every name.
         let if_start = off;
         let mut k = 0usize;
         while k < n_if {
@@ -529,7 +533,7 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         }
         let ifaces = Ifaces { raw: &buf[if_start..off], n: n_if };
 
-        // v5: provides / wants name lists (B-class session routing).
+        // provides / wants name lists (B-class session routing).
         let (provides, off2) = read_names(buf, off)?;
         let (wants, off3) = read_names(buf, off2)?;
         off = off3;
@@ -552,7 +556,7 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
     Ok(n)
 }
 
-/// Read a v5 Names list at `off`: `[count u64]` then per entry `[len][bytes pad8]`.
+/// Read a Names list at `off`: `[count u64]` then per entry `[len][bytes pad8]`.
 /// Returns the decoded view and the offset just past it.
 fn read_names(buf: &[u8], mut off: usize) -> Result<(Names<'_>, usize), ParseError> {
     let n = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
@@ -607,7 +611,7 @@ impl<'a> Builder<'a> {
     fn ensure(&self, n: usize) -> Option<()> {
         if self.off + n <= self.buf.len() { Some(()) } else { None }
     }
-    /// Bytes a v4 interface list occupies on the wire: 8 (count) + per entry
+    /// Bytes an interface list occupies on the wire: 8 (count) + per entry
     /// (8 name_len + align8(name) + 8 arg).
     fn ifaces_wire_len(ifaces: &[Iface]) -> usize {
         let mut n = 8usize;
@@ -659,7 +663,7 @@ impl<'a> Builder<'a> {
         self.add_ifaces_full(name, need, persist, elf, ifaces, &[], &[])
     }
 
-    /// v5: inline-ELF service with interfaces AND named provides/wants.
+    /// Inline-ELF service with interfaces AND named provides/wants.
     pub fn add_ifaces_full(&mut self, name: &[u8], need: CapNeed, persist: bool, elf: &[u8], ifaces: &[Iface], provides: &[&[u8]], wants: &[&[u8]]) -> Option<()> {
         if name.len() > MAX_NAME { return None; }
         let npad = align8(name.len());
@@ -706,7 +710,7 @@ impl<'a> Builder<'a> {
         self.add_named_ifaces_full(name, path, need, persist, ifaces, &[], &[])
     }
 
-    /// v5: path service with interfaces AND named provides/wants.
+    /// Path service with interfaces AND named provides/wants.
     pub fn add_named_ifaces_full(&mut self, name: &[u8], path: &[u8], need: CapNeed, persist: bool, ifaces: &[Iface], provides: &[&[u8]], wants: &[&[u8]]) -> Option<()> {
         if name.len() > MAX_NAME || path.len() > MAX_NAME { return None; }
         let npad = align8(name.len());
@@ -909,5 +913,30 @@ mod tests {
             assert_eq!(iface_from_name(nm.as_bytes()), Some(ty));
             assert_eq!(iface_name(ty), nm);
         }
+    }
+
+    #[test]
+    fn provides_wants_roundtrip() {
+        // provides/wants named service-session routing survives build+parse, in order.
+        let mut buf = sample_buf(4096);
+        {
+            let mut b = Builder::new(&mut buf, 2).unwrap();
+            b.add_named_ifaces_full(b"db", b"/bin/db", CapNeed(0), true, &[],
+                &[b"sql", b"blob"], &[]).unwrap();
+            b.add_named_ifaces_full(b"app", b"/bin/app", CapNeed(0), true, &[],
+                &[], &[b"sql"]).unwrap();
+        }
+        let mut seen: Vec<(Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>)> = Vec::new();
+        parse(&buf, |s| {
+            let p: Vec<Vec<u8>> = s.provides.iter().map(|n| n.to_vec()).collect();
+            let w: Vec<Vec<u8>> = s.wants.iter().map(|n| n.to_vec()).collect();
+            seen.push((s.name.to_vec(), p, w));
+        }).unwrap();
+        assert_eq!(seen[0].0, b"db".to_vec());
+        assert_eq!(seen[0].1, vec![b"sql".to_vec(), b"blob".to_vec()]);
+        assert_eq!(seen[0].2, Vec::<Vec<u8>>::new());
+        assert_eq!(seen[1].0, b"app".to_vec());
+        assert_eq!(seen[1].1, Vec::<Vec<u8>>::new());
+        assert_eq!(seen[1].2, vec![b"sql".to_vec()]);
     }
 }
