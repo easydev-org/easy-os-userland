@@ -114,9 +114,8 @@ pub mod iface {
     pub const TCP_REQ_RECV: u16 = 17;       // netstack server: request (RECV)
     pub const TCP_REP_SEND: u16 = 18;       // netstack server: reply (SEND)
     // Filesystem channel (control page + req/rep endpoints)
-    pub const FS_CTL_PAGE_RW: u16 = 19;     // fs control page (RW)
-    pub const FS_REQ_SEND: u16 = 20;        // fs client: request (SEND)
-    pub const FS_REP_RECV: u16 = 21;        // fs client: reply (RECV)
+    pub const FS_CTL_PAGE_RW: u16 = 19;     // fs control page (RW, legacy ctl)
+    pub const FS_OPEN_SEND: u16 = 20;       // fs client: OPEN-session endpoint (SEND)
     // Hypervisor
     pub const GUEST_RAM_REGION: u16 = 22;   // guest RAM region (RW)
     pub const DISK_REGION: u16 = 23;        // disk region (RW)
@@ -146,11 +145,11 @@ pub mod preset {
     pub const NETCLIENT: &[Iface] = &[i(I::TCP_REQ_SEND), i(I::TCP_REP_RECV)];
     pub const FETCH: &[Iface] = &[
         i(I::TCP_REQ_SEND), i(I::TCP_REP_RECV),
-        i(I::FS_CTL_PAGE_RW), i(I::FS_REQ_SEND), i(I::FS_REP_RECV),
+        i(I::FS_CTL_PAGE_RW), i(I::FS_OPEN_SEND),
     ];
     pub const VMM: &[Iface] = &[
         i(I::GUEST_RAM_REGION), i(I::DISK_REGION),
-        i(I::FS_CTL_PAGE_RW), i(I::FS_REQ_SEND), i(I::FS_REP_RECV),
+        i(I::FS_CTL_PAGE_RW), i(I::FS_OPEN_SEND),
     ];
     pub const NET: &[Iface] = &[
         i(I::NET_DEVICE), ic(I::SCRATCH_PAGE_RW, 4), i(I::TCP_REQ_RECV), i(I::TCP_REP_SEND),
@@ -171,7 +170,7 @@ pub const fn is_endpoint_iface(ty: u16) -> bool {
         iface::CLIENT_EP_SEND | iface::CLIENT_EP_RECV
         | iface::TCP_REQ_SEND | iface::TCP_REP_RECV
         | iface::TCP_REQ_RECV | iface::TCP_REP_SEND
-        | iface::FS_REQ_SEND | iface::FS_REP_RECV)
+        | iface::FS_OPEN_SEND)
 }
 
 /// Named endpoint-ordinal contracts for services that are NOT wired from a manifest
@@ -212,7 +211,7 @@ pub mod endpoint {
 /// same preset list init grants from — there is no second place to keep in sync.
 ///
 /// Compile-time safety: use it in a `const` (e.g. `const N: usize =
-/// ep_nth(preset::FETCH, iface::FS_REQ_SEND)`). If `ty` is not an endpoint-kind
+/// ep_nth(preset::FETCH, iface::FS_OPEN_SEND)`). If `ty` is not an endpoint-kind
 /// iface of `list`, this panics at const-eval -> a COMPILE ERROR, so a service
 /// that references an interface its preset does not provide fails to build rather
 /// than silently hitting the wrong endpoint at runtime.
@@ -511,19 +510,17 @@ mod tests {
     #[test]
     fn ep_nth_derives_from_preset() {
         use crate::iface as I;
-        // FETCH = [TCP_REQ_SEND, TCP_REP_RECV, FS_CTL_PAGE_RW, FS_REQ_SEND, FS_REP_RECV]
-        // endpoint-kind ordinals: TCP_REQ_SEND=0, TCP_REP_RECV=1, FS_REQ_SEND=2, FS_REP_RECV=3
+        // FETCH = [TCP_REQ_SEND, TCP_REP_RECV, FS_CTL_PAGE_RW, FS_OPEN_SEND]
+        // endpoint-kind ordinals: TCP_REQ_SEND=0, TCP_REP_RECV=1, FS_OPEN_SEND=2
         assert_eq!(ep_nth(preset::FETCH, I::TCP_REQ_SEND), 0);
         assert_eq!(ep_nth(preset::FETCH, I::TCP_REP_RECV), 1);
-        assert_eq!(ep_nth(preset::FETCH, I::FS_REQ_SEND), 2);
-        assert_eq!(ep_nth(preset::FETCH, I::FS_REP_RECV), 3);
+        assert_eq!(ep_nth(preset::FETCH, I::FS_OPEN_SEND), 2);
         // NET = [NET_DEVICE, SCRATCH_PAGE_RW x4, TCP_REQ_RECV, TCP_REP_SEND]
         // NET_DEVICE/SCRATCH are non-endpoint -> TCP_REQ_RECV=0, TCP_REP_SEND=1
         assert_eq!(ep_nth(preset::NET, I::TCP_REQ_RECV), 0);
         assert_eq!(ep_nth(preset::NET, I::TCP_REP_SEND), 1);
-        // VMM = [GUEST_RAM_REGION, DISK_REGION, FS_CTL_PAGE_RW, FS_REQ_SEND, FS_REP_RECV]
-        assert_eq!(ep_nth(preset::VMM, I::FS_REQ_SEND), 0);
-        assert_eq!(ep_nth(preset::VMM, I::FS_REP_RECV), 1);
+        // VMM = [GUEST_RAM_REGION, DISK_REGION, FS_CTL_PAGE_RW, FS_OPEN_SEND]
+        assert_eq!(ep_nth(preset::VMM, I::FS_OPEN_SEND), 0);
         // NETCLIENT = [TCP_REQ_SEND, TCP_REP_RECV]
         assert_eq!(ep_nth(preset::NETCLIENT, I::TCP_REQ_SEND), 0);
         assert_eq!(ep_nth(preset::NETCLIENT, I::TCP_REP_RECV), 1);
