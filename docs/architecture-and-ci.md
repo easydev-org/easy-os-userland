@@ -124,15 +124,21 @@ serves both worlds. Full design: `easy-os-easyrt/base-linux.md`.
 Run it (no KVM needed):
 
 ```sh
-cd build/deps/easy-os-easyrt && bash tests/base_linux_regress.sh   # 6 datapath tests
-cd build/deps/easy-os-servers && bash tests/base_linux_a4.sh       # the REAL calcserver, native
+cd build/deps/easy-os-easyrt   && bash tests/base_linux_regress.sh  # A1–A3: 6 datapath tests
+cd build/deps/easy-os-servers  && bash tests/base_linux_a4.sh       # A4: the REAL calcserver, native
+cd build/deps/easy-os-servers  && bash tests/base_linux_boot.sh     # A5: the REAL init + /etc/manifest, native
 ```
 
+**A5 is the real system, not a component**: the launcher plays bootinit, spawns
+the actual `init_rs` suspended, grants it the manifest region + fs-open/ctl caps,
+releases it; init reads `/etc/manifest` (inline-ELF services, no block device),
+spawns `echosrv` (provides=echo) + `echocli` (wants=echo) as separate processes,
+routes the named session, and the client's call completes — `BASE_LINUX_BOOT_PASS`.
+
 CI: the servers `regress` workflow has a second job, **base-linux**, that runs
-`base_linux_a4.sh` on the standard runner (no KVM/qemu): it builds the actual
-`calcserver_rs` for linux-gnu, spawns it as a Linux process, and drives the real
-typed IDL RPC (add/mul) — `BASELINUX_A4_PASS`. The `easy-os-easyrt` repo also has
-its own `base-linux` workflow for the six datapath tests.
+BOTH `base_linux_a4.sh` (real calcserver) and `base_linux_boot.sh` (real
+init+manifest boot) on the standard runner (no KVM/qemu). The `easy-os-easyrt`
+repo also has its own `base-linux` workflow for the A1–A3 datapath tests.
 
 Honest ceiling: base-linux has no kernel-enforced capabilities and cannot map
 memory into another process's address space, so it is a **development / CI /
