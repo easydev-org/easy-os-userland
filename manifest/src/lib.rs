@@ -174,6 +174,36 @@ pub const fn is_endpoint_iface(ty: u16) -> bool {
         | iface::FS_REQ_SEND | iface::FS_REP_RECV)
 }
 
+/// Named endpoint-ordinal contracts for services that are NOT wired from a manifest
+/// preset: the boot chain (bootinit grants these directly) and simple pairwise
+/// sessions. Consumers reference these NAMES instead of literal 0/1/2/3, so the
+/// grant order and the read order come from one place. bootinit asserts it grants
+/// in exactly this order (loud failure instead of a silent misroute).
+pub mod endpoint {
+    /// Pairwise request/reply session (a client<->server or driver<->server pair):
+    /// ordinal 0 is the request endpoint, 1 the reply endpoint.
+    pub const REQ: usize = 0;
+    pub const REP: usize = 1;
+
+    /// virtio-blk driver: [req, rep] granted by bootinit, in this order.
+    pub const BLK_REQ: usize = 0;
+    pub const BLK_REP: usize = 1;
+
+    /// fs server (sqfs/minixfs): granted [fs_req, fs_rep, blk_req, blk_rep].
+    pub const FS_REQ: usize = 0;
+    pub const FS_REP: usize = 1;
+    pub const FS_BLK_REQ: usize = 2;
+    pub const FS_BLK_REP: usize = 3;
+
+    /// init: granted [fs_req, fs_rep, ctl] by bootinit.
+    pub const INIT_FS_REQ: usize = 0;
+    pub const INIT_FS_REP: usize = 1;
+    pub const INIT_CTL: usize = 2;
+
+    /// switchctl CLI: granted [ctl].
+    pub const CTL: usize = 0;
+}
+
 /// The ordinal (0-based) of interface `ty` **among the endpoint-kind ifaces** of
 /// `list` — i.e. exactly the `nth` a service must pass to `find_endpoint_nth`.
 ///
