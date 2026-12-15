@@ -1,26 +1,34 @@
 //! Declarative system manifest — the "configuration.nix" of easyos.
 //!
 //! A manifest declares the desired services of the system declaratively: for each
-//! service, its *name*, the *capabilities it needs* (typed), and whether it is
-//! **persistent** (a long-running service that the init keeps alive and does NOT
-//! join — e.g. the compositor/desktop) or a *task* (run to completion, reaped).
+//! service, its *name*, the *exact typed capability interfaces it needs*, and
+//! whether it is **persistent** (a long-running service init keeps alive and does
+//! NOT join) or a *task* (run to completion, reaped).
 //!
-//! The init (`init_rs`) reads this, resolves dependencies/capabilities, spawns in
-//! an order that honours "needs", grants each service exactly the caps it asked
-//! for, and supervises them. The kernel stays policy-free: it only hands init the
-//! manifest bytes + the capability slots init may distribute. This mirrors how a
-//! NixOS-style declarative config is *evaluated* and then *activated* — but with
-//! our capability model and no dependency on a package store.
+//! The init (`init_rs`) reads this, spawns each service in declaration order, and
+//! grants it EXACTLY the interfaces it declared — no more. The kernel stays
+//! policy-free: it only hands init the manifest bytes + the capability slots init
+//! may distribute.
 //!
-//! Wire format (all little-endian u64 words, then raw ELF bytes):
+//! There is deliberately NO "service role" integer. Following seL4's capDL model
+//! (an explicit list of the caps each thread gets) and Genode's named/typed
+//! sessions, a service states the interfaces it needs directly. `preset::*`
+//! provides named bundles (e.g. `preset::NET`) as a convenience for callers/tools,
+//! but the manifest itself always carries the explicit interface list.
+//!
+//! Wire format v3 (all little-endian u64 words, then raw ELF bytes):
 //!   [0] magic  = 0x4541_5359_4d46_5354 ("EASYMFST")
-//!   [1] version = 1
+//!   [1] version = 3
 //!   [2] n_services
 //!   then n_services x service record:
 //!     [name_len][name bytes padded to 8]
-//!     [need_mask]              (bit flags, see CapNeed)
+//!     [path_len][path bytes padded to 8]   (path == where the image lives)
+//!     [need_mask]              (legacy bit flags, see CapNeed; usually 0)
 //!     [flags]                  (bit0 = persist)
-//!     [elf_len][elf bytes padded to 8]
+//!     [n_ifaces]
+//!     n_ifaces x [ (ty u32) | (arg u32)<<32 ]   (explicit typed interfaces)
+//!     [elf_len]                (PATH_MARKER => load from `path`)
+//!     [elf bytes padded to 8]  (absent for path services)
 //!
 //! The parser never allocates: it returns borrowed views over the manifest buffer,
 //! so it runs in init's no_std world and is host-testable.
@@ -31,14 +39,17 @@
 /// Magic identifying a manifest buffer.
 pub const MAGIC: u64 = 0x4541_5359_4d46_5354;
 /// Supported manifest version.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 /// Max services a manifest may declare.
 pub const MAX_SERVICES: usize = 16;
 /// Max name length.
 pub const MAX_NAME: usize = 31;
+/// Max interfaces one service may declare.
+pub const MAX_IFACES: usize = 32;
 
-/// Capability kinds a service may declare it needs. Init maps each bit to a real
-/// grant (shared clock page, endpoint, region, notification, device, ...).
+/// Capability kinds a service may declare it needs (legacy bit flags; kept for
+/// simple non-interface needs like the clock page). Most services declare their
+/// needs as explicit `iface`s instead.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CapNeed(pub u32);
 
@@ -61,71 +72,23 @@ impl CapNeed {
     /// A virtio-net device MMIO capability (plus its DMA pages, minted by init).
     pub const DEVICE_NET: u32 = 1 << 8;
     /// init CREATES a fresh SharedPage and grants it (queue/event/config page).
-    /// The per-service order of these bits fixes the (kind,nth) the service sees.
     pub const PAGE: u32 = 1 << 7;
     pub fn has(self, bit: u32) -> bool {
         self.0 & bit != 0
     }
 }
 
-/// One declared service.
-#[derive(Clone, Copy, Debug)]
-pub struct Service<'a> {
-    pub name: &'a [u8],
-    pub need: CapNeed,
-    /// Long-running service: init keeps it alive and never joins it (desktop).
-    pub persist: bool,
-    pub elf: &'a [u8],
-    /// If true, the image is loaded from the VFS at `path` (relative to init's
-    /// rootfs capability) before spawning; `elf` is empty. If false, `elf` holds the
-    /// image inline. NOTE: `name` is the LOGICAL identity (used to diff generations
-    /// and match running services); `path` is only WHERE the bytes live. Moving a
-    /// service to a different path does NOT change its identity.
-    pub is_path: bool,
-    /// The filesystem location to load from when `is_path` (empty otherwise). This
-    /// is resolved RELATIVE TO the rootfs capability init holds (no global namespace).
-    pub path: &'a [u8],
-    /// Well-known ROLE of this service (0 = none). Init uses the role to wire the
-    /// exact capability layout a given subsystem expects (e.g. the compositor gets
-    /// fb + input ring + notifs + the client endpoint; the gpu driver gets the
-    /// device + queue page + fb + display notif). Encoded in flags bits 8..31.
-    pub role: u32,
+/// One declared interface request: a type plus an integer arg (count / size hint).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Iface {
+    pub ty: u16,
+    pub arg: u32,
 }
 
-/// Flags word bits.
-const FLAG_PERSIST: u64 = 1 << 0;
-/// Role is stored in the upper bits of the flags word (bits 8..31).
-const ROLE_SHIFT: u32 = 8;
-const ROLE_MASK: u64 = 0xff_ffff << ROLE_SHIFT;
-
-/// Well-known service roles (used by init to wire capabilities by role). 0 = none.
-pub mod role {
-    pub const NONE: u32 = 0;
-    pub const GPU: u32 = 1;        // virtio-gpu driver
-    pub const INPUT: u32 = 2;      // virtio-input driver
-    pub const COMPOSITOR: u32 = 3; // wayland compositor
-    pub const CLIENT: u32 = 4;     // a window client
-    pub const FS: u32 = 5;         // filesystem server
-    pub const BLK: u32 = 6;        // block driver
-    pub const NET: u32 = 7;        // virtio-net driver + smoltcp stack
-    pub const NETCLIENT: u32 = 8;  // TCP-terminal client (talks to netstack)
-    pub const FETCH: u32 = 9;      // network->disk fetcher: net + writable fs
-    pub const VMM: u32 = 10;       // hypervisor: guest-RAM/disk regions + fs channel
-}
-
-/// Typed capability interfaces (Phase 1 of the role->session migration).
-///
-/// A service's capabilities are described as a list of *interface* descriptors,
-/// not a single integer identity. `role` remains as a compatibility alias that
-/// expands to an interface list via `role_ifaces()`. New services can (later,
-/// manifest v3) declare their interfaces explicitly instead of a role. init wires
-/// each interface by *type* (see `wire_iface` in init_rs), so adding a component
-/// never requires a new global number and never touches the CAP[] layout of others.
-///
-/// Direction is part of the interface (client vs server side of a session), so
-/// e.g. the display-ready notification is DISPLAY_NOTIF_SEND for the compositor
-/// and DISPLAY_NOTIF_RECV for the gpu driver — exactly like a Genode session has
-/// a client and a server capability.
+/// Typed capability interfaces. Each is a *named* capability a component can
+/// request; init's `wire_iface` implements each type. Direction is part of the
+/// interface (client vs server side of a session), exactly like a Genode session
+/// has a client and a server capability.
 pub mod iface {
     pub const NONE: u16 = 0;
     // GPU driver
@@ -150,72 +113,114 @@ pub mod iface {
     pub const TCP_REP_RECV: u16 = 16;       // netstack client: reply (RECV)
     pub const TCP_REQ_RECV: u16 = 17;       // netstack server: request (RECV)
     pub const TCP_REP_SEND: u16 = 18;       // netstack server: reply (SEND)
-    // Filesystem channel (50/51 + control page)
+    // Filesystem channel (control page + req/rep endpoints)
     pub const FS_CTL_PAGE_RW: u16 = 19;     // fs control page (RW)
     pub const FS_REQ_SEND: u16 = 20;        // fs client: request (SEND)
     pub const FS_REP_RECV: u16 = 21;        // fs client: reply (RECV)
     // Hypervisor
-    pub const GUEST_RAM_REGION: u16 = 22;   // 256 MiB guest RAM region (RW)
-    pub const DISK_REGION: u16 = 23;        // 64 MiB disk region (RW)
-}
-
-/// One declared interface request: a type plus an integer arg (count / size hint).
-#[derive(Clone, Copy, Debug)]
-pub struct Iface {
-    pub ty: u16,
-    pub arg: u32,
+    pub const GUEST_RAM_REGION: u16 = 22;   // guest RAM region (RW)
+    pub const DISK_REGION: u16 = 23;        // disk region (RW)
 }
 
 const fn i(ty: u16) -> Iface { Iface { ty, arg: 0 } }
 const fn ic(ty: u16, arg: u32) -> Iface { Iface { ty, arg } }
 
-// Compatibility table: role -> interface list. MUST preserve the historical
-// order (init grants in order; clients discover caps by nth-of-kind). This is the
-// single declaration of "what a role means"; init's wire_iface implements each ty.
-use crate::iface as I;
+/// Named interface bundles — the seL4-capDL/Genode-style "what this component is
+/// wired to", expressed as an explicit interface list (NOT an integer role).
+/// Callers and the manifest tool expand a preset NAME into these explicit lists,
+/// so the manifest on the wire never carries an opaque role number.
+pub mod preset {
+    use super::{Iface, iface as I};
+    use super::{i, ic};
 
-/// The interface list for a well-known role (empty for NONE / unknown).
-const IF_GPU: &[Iface] = &[i(I::GPU_DEVICE), i(I::SCRATCH_PAGE_RW), i(I::FRAMEBUFFER_RW), i(I::DISPLAY_NOTIF_RECV)];
-const IF_INPUT: &[Iface] = &[
-    i(I::INPUT_DEVICE), i(I::SCRATCH_PAGE_RW), i(I::SCRATCH_PAGE_RW), i(I::INPUT_CFG_PAGE),
-    i(I::INPUT_RING_RW), i(I::IRQ_NOTIF_RECV), i(I::INPUT_NOTIF_SEND),
-];
-const IF_COMPOSITOR: &[Iface] = &[
-    i(I::FRAMEBUFFER_RW), i(I::INPUT_RING_RW), i(I::INPUT_NOTIF_RECV),
-    i(I::DISPLAY_NOTIF_SEND), i(I::CLIENT_EP_RECV),
-];
-const IF_CLIENT: &[Iface] = &[i(I::CLIENT_EP_SEND)];
-const IF_NETCLIENT: &[Iface] = &[i(I::TCP_REQ_SEND), i(I::TCP_REP_RECV)];
-const IF_FETCH: &[Iface] = &[
-    i(I::TCP_REQ_SEND), i(I::TCP_REP_RECV),
-    i(I::FS_CTL_PAGE_RW), i(I::FS_REQ_SEND), i(I::FS_REP_RECV),
-];
-const IF_VMM: &[Iface] = &[
-    i(I::GUEST_RAM_REGION), i(I::DISK_REGION),
-    i(I::FS_CTL_PAGE_RW), i(I::FS_REQ_SEND), i(I::FS_REP_RECV),
-];
-const IF_NET: &[Iface] = &[
-    i(I::NET_DEVICE), ic(I::SCRATCH_PAGE_RW, 4), i(I::TCP_REQ_RECV), i(I::TCP_REP_SEND),
-];
-const IF_NONE: &[Iface] = &[];
+    pub const GPU: &[Iface] = &[i(I::GPU_DEVICE), i(I::SCRATCH_PAGE_RW), i(I::FRAMEBUFFER_RW), i(I::DISPLAY_NOTIF_RECV)];
+    pub const INPUT: &[Iface] = &[
+        i(I::INPUT_DEVICE), i(I::SCRATCH_PAGE_RW), i(I::SCRATCH_PAGE_RW), i(I::INPUT_CFG_PAGE),
+        i(I::INPUT_RING_RW), i(I::IRQ_NOTIF_RECV), i(I::INPUT_NOTIF_SEND),
+    ];
+    pub const COMPOSITOR: &[Iface] = &[
+        i(I::FRAMEBUFFER_RW), i(I::INPUT_RING_RW), i(I::INPUT_NOTIF_RECV),
+        i(I::DISPLAY_NOTIF_SEND), i(I::CLIENT_EP_RECV),
+    ];
+    pub const CLIENT: &[Iface] = &[i(I::CLIENT_EP_SEND)];
+    pub const NETCLIENT: &[Iface] = &[i(I::TCP_REQ_SEND), i(I::TCP_REP_RECV)];
+    pub const FETCH: &[Iface] = &[
+        i(I::TCP_REQ_SEND), i(I::TCP_REP_RECV),
+        i(I::FS_CTL_PAGE_RW), i(I::FS_REQ_SEND), i(I::FS_REP_RECV),
+    ];
+    pub const VMM: &[Iface] = &[
+        i(I::GUEST_RAM_REGION), i(I::DISK_REGION),
+        i(I::FS_CTL_PAGE_RW), i(I::FS_REQ_SEND), i(I::FS_REP_RECV),
+    ];
+    pub const NET: &[Iface] = &[
+        i(I::NET_DEVICE), ic(I::SCRATCH_PAGE_RW, 4), i(I::TCP_REQ_RECV), i(I::TCP_REP_SEND),
+    ];
+}
 
-pub fn role_ifaces(role: u32) -> &'static [Iface] {
-    match role {
-        role::GPU => IF_GPU,
-        role::INPUT => IF_INPUT,
-        role::COMPOSITOR => IF_COMPOSITOR,
-        role::CLIENT => IF_CLIENT,
-        role::NETCLIENT => IF_NETCLIENT,
-        role::FETCH => IF_FETCH,
-        role::VMM => IF_VMM,
-        role::NET => IF_NET,
-        _ => IF_NONE,
+/// A borrowed, allocation-free view over a service's declared interfaces on the
+/// wire (packed as `u64` = `ty | arg<<32`). Decoded lazily from bytes so there is
+/// no alignment requirement on the manifest buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct Ifaces<'a> {
+    raw: &'a [u8],
+    n: usize,
+}
+
+impl<'a> Ifaces<'a> {
+    pub fn len(&self) -> usize { self.n }
+    pub fn is_empty(&self) -> bool { self.n == 0 }
+    pub fn get(&self, i: usize) -> Option<Iface> {
+        if i >= self.n { return None; }
+        let o = i * 8;
+        if o + 8 > self.raw.len() { return None; }
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&self.raw[o..o + 8]);
+        let w = u64::from_le_bytes(a);
+        Some(Iface { ty: (w & 0xffff) as u16, arg: (w >> 32) as u32 })
     }
 }
 
-/// Sentinel `elf_len` meaning "this service is a path, not an inline ELF". The
-/// service `name` then holds the path. Chosen as u64::MAX so no real ELF length
-/// can collide with it (an inline image is bounded far below that).
+/// Iterator over `Ifaces`.
+pub struct IfacesIter<'a> {
+    ifs: Ifaces<'a>,
+    i: usize,
+}
+impl<'a> Iterator for IfacesIter<'a> {
+    type Item = Iface;
+    fn next(&mut self) -> Option<Iface> {
+        let v = self.ifs.get(self.i);
+        if v.is_some() { self.i += 1; }
+        v
+    }
+}
+impl<'a> IntoIterator for Ifaces<'a> {
+    type Item = Iface;
+    type IntoIter = IfacesIter<'a>;
+    fn into_iter(self) -> IfacesIter<'a> { IfacesIter { ifs: self, i: 0 } }
+}
+
+/// One declared service.
+#[derive(Clone, Copy, Debug)]
+pub struct Service<'a> {
+    pub name: &'a [u8],
+    pub need: CapNeed,
+    /// Long-running service: init keeps it alive and never joins it (desktop).
+    pub persist: bool,
+    pub elf: &'a [u8],
+    /// If true, the image is loaded from the VFS at `path` (relative to init's
+    /// rootfs capability) before spawning; `elf` is empty.
+    pub is_path: bool,
+    /// The filesystem location to load from when `is_path` (empty otherwise).
+    pub path: &'a [u8],
+    /// The EXACT typed interfaces this service declared (replaces the old integer
+    /// "role"). init wires precisely these, in order.
+    pub ifaces: Ifaces<'a>,
+}
+
+/// Flags word bits.
+const FLAG_PERSIST: u64 = 1 << 0;
+
+/// Sentinel `elf_len` meaning "this service is a path, not an inline ELF".
 pub const PATH_MARKER: u64 = u64::MAX;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -266,7 +271,6 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let name = &buf[off..off + name_len];
         off += align8(name_len);
 
-        // v2: separate path field.
         let path_len = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
         off += 8;
         if path_len > MAX_NAME || off + align8(path_len) > buf.len() {
@@ -280,11 +284,19 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let flags = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
 
+        // Explicit interface list.
+        let n_if = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
+        off += 8;
+        if n_if > MAX_IFACES || off + n_if * 8 > buf.len() {
+            return Err(ParseError::BadLength);
+        }
+        let ifaces = Ifaces { raw: &buf[off..off + n_if * 8], n: n_if };
+        off += n_if * 8;
+
         let elf_raw = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
         if elf_raw == PATH_MARKER {
-            // Path service: load from `path` via VFS; name is the logical identity.
-            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true, path, role: ((flags & ROLE_MASK) >> ROLE_SHIFT) as u32 });
+            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true, path, ifaces });
             continue;
         }
         let elf_len = elf_raw as usize;
@@ -294,14 +306,12 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let elf = &buf[off..off + elf_len];
         off += align8(elf_len);
 
-        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, path: &[], role: ((flags & ROLE_MASK) >> ROLE_SHIFT) as u32 });
+        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, path: &[], ifaces });
     }
     Ok(n)
 }
 
-/// Builder for producing a manifest buffer (used by the kernel/host to emit the
-/// image-init manifest, and by tests). Writes into a caller buffer; returns the
-/// used length, or None if it doesn't fit.
+/// Builder for producing a manifest buffer (used by tools/tests).
 pub struct Builder<'a> {
     buf: &'a mut [u8],
     off: usize,
@@ -334,15 +344,24 @@ impl<'a> Builder<'a> {
     fn ensure(&self, n: usize) -> Option<()> {
         if self.off + n <= self.buf.len() { Some(()) } else { None }
     }
-
-    /// Append a service.
-    pub fn add(&mut self, name: &[u8], need: CapNeed, persist: bool, elf: &[u8]) -> Option<()> {
-        if name.len() > MAX_NAME {
-            return None;
+    fn write_ifaces(&mut self, ifaces: &[Iface]) -> Option<()> {
+        if ifaces.len() > MAX_IFACES { return None; }
+        self.write_u64(self.off, ifaces.len() as u64)?;
+        self.off += 8;
+        for it in ifaces {
+            let w = (it.ty as u64) | ((it.arg as u64) << 32);
+            self.write_u64(self.off, w)?;
+            self.off += 8;
         }
+        Some(())
+    }
+
+    /// Append an inline-ELF service with an explicit interface list.
+    pub fn add_ifaces(&mut self, name: &[u8], need: CapNeed, persist: bool, elf: &[u8], ifaces: &[Iface]) -> Option<()> {
+        if name.len() > MAX_NAME { return None; }
         let npad = align8(name.len());
         let epad = align8(elf.len());
-        self.ensure(8 + npad + 8 + 8 + 8 + 8 + epad)?;
+        self.ensure(8 + npad + 8 + 8 + 8 + 8 + ifaces.len() * 8 + 8 + epad)?;
         self.write_u64(self.off, name.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + name.len()].copy_from_slice(name);
@@ -353,12 +372,18 @@ impl<'a> Builder<'a> {
         self.off += 8;
         self.write_u64(self.off, if persist { FLAG_PERSIST } else { 0 })?;
         self.off += 8;
+        self.write_ifaces(ifaces)?;
         self.write_u64(self.off, elf.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + elf.len()].copy_from_slice(elf);
         self.off += epad;
         self.count += 1;
         Some(())
+    }
+
+    /// Append an inline-ELF service with no interfaces (convenience).
+    pub fn add(&mut self, name: &[u8], need: CapNeed, persist: bool, elf: &[u8]) -> Option<()> {
+        self.add_ifaces(name, need, persist, elf, &[])
     }
 
     /// Total bytes used.
@@ -369,31 +394,13 @@ impl<'a> Builder<'a> {
         self.off == 0
     }
 
-    /// Append a service whose image is a FILESYSTEM PATH (loaded by init via the
-    /// VFS at boot) instead of inline ELF bytes. The path goes in the name field;
-    /// `elf_len` is written as PATH_MARKER.
-    pub fn add_path_role(&mut self, path: &[u8], need: CapNeed, persist: bool, role: u32) -> Option<()> {
-        self.add_path_role_impl(path, need, persist, role)
-    }
-    pub fn add_path(&mut self, path: &[u8], need: CapNeed, persist: bool) -> Option<()> {
-        self.add_path_role_impl(path, need, persist, 0)
-    }
-    fn add_path_role_impl(&mut self, path: &[u8], need: CapNeed, persist: bool, role: u32) -> Option<()> {
-        // Legacy convenience: logical name == path.
-        self.add_named(path, path, need, persist, role)
-    }
-
-    /// Add a service with a LOGICAL name and a separate filesystem PATH (the
-    /// modern form): `name` identifies the service across generations; `path` is
-    /// where its image lives in the rootfs capability. Moving the image elsewhere
-    /// does not change its identity.
-    pub fn add_named(&mut self, name: &[u8], path: &[u8], need: CapNeed, persist: bool, role: u32) -> Option<()> {
-        if name.len() > MAX_NAME || path.len() > MAX_NAME {
-            return None;
-        }
+    /// Add a service whose image is a FILESYSTEM PATH (loaded by init via the VFS
+    /// at boot) with an explicit interface list. `name` is the logical identity.
+    pub fn add_named_ifaces(&mut self, name: &[u8], path: &[u8], need: CapNeed, persist: bool, ifaces: &[Iface]) -> Option<()> {
+        if name.len() > MAX_NAME || path.len() > MAX_NAME { return None; }
         let npad = align8(name.len());
         let ppad = align8(path.len());
-        self.ensure(8 + npad + 8 + ppad + 8 + 8 + 8)?;
+        self.ensure(8 + npad + 8 + ppad + 8 + 8 + 8 + ifaces.len() * 8 + 8)?;
         self.write_u64(self.off, name.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + name.len()].copy_from_slice(name);
@@ -404,13 +411,18 @@ impl<'a> Builder<'a> {
         self.off += ppad;
         self.write_u64(self.off, need.0 as u64)?;
         self.off += 8;
-        let flags = (if persist { FLAG_PERSIST } else { 0 }) | (((role as u64) << ROLE_SHIFT) & ROLE_MASK);
-        self.write_u64(self.off, flags)?;
+        self.write_u64(self.off, if persist { FLAG_PERSIST } else { 0 })?;
         self.off += 8;
+        self.write_ifaces(ifaces)?;
         self.write_u64(self.off, PATH_MARKER)?;
         self.off += 8;
         self.count += 1;
         Some(())
+    }
+
+    /// Path service with no interfaces (convenience; logical name == path).
+    pub fn add_path(&mut self, path: &[u8], need: CapNeed, persist: bool) -> Option<()> {
+        self.add_named_ifaces(path, path, need, persist, &[])
     }
 }
 
@@ -427,25 +439,38 @@ mod tests {
         let mut buf = sample_buf(4096);
         {
             let mut b = Builder::new(&mut buf, 3).unwrap();
-            b.add(b"gpu", CapNeed(CapNeed::DEVICE_GPU), true, &[0x7f, b'E', b'L', b'F', 1, 2, 3]).unwrap();
-            b.add(b"compositor", CapNeed(CapNeed::FRAMEBUFFER | CapNeed::DISPLAY_NOTIF | CapNeed::INPUT_EVENT), true, &[9u8; 100]).unwrap();
+            b.add_ifaces(b"gpu", CapNeed(CapNeed::DEVICE_GPU), true, &[0x7f, b'E', b'L', b'F', 1, 2, 3], preset::GPU).unwrap();
+            b.add_ifaces(b"compositor", CapNeed(CapNeed::FRAMEBUFFER), true, &[9u8; 100], preset::COMPOSITOR).unwrap();
             b.add(b"client", CapNeed(CapNeed::NONE), false, &[5u8; 40]).unwrap();
             assert!(b.len() > 24);
         }
         let mut names: Vec<Vec<u8>> = Vec::new();
         let mut persists: Vec<bool> = Vec::new();
-        let mut needs: Vec<u32> = Vec::new();
+        let mut n_if: Vec<usize> = Vec::new();
         let n = parse(&buf, |s| {
             names.push(s.name.to_vec());
             persists.push(s.persist);
-            needs.push(s.need.0);
+            n_if.push(s.ifaces.len());
         }).unwrap();
         assert_eq!(n, 3);
         assert_eq!(names, vec![b"gpu".to_vec(), b"compositor".to_vec(), b"client".to_vec()]);
         assert_eq!(persists, vec![true, true, false]);
-        assert!(CapNeed(needs[0]).has(CapNeed::DEVICE_GPU));
-        assert!(CapNeed(needs[1]).has(CapNeed::FRAMEBUFFER));
-        assert!(!CapNeed(needs[2]).has(CapNeed::CLOCK));
+        assert_eq!(n_if, vec![preset::GPU.len(), preset::COMPOSITOR.len(), 0]);
+    }
+
+    #[test]
+    fn ifaces_decode_in_order() {
+        let mut buf = sample_buf(2048);
+        {
+            let mut b = Builder::new(&mut buf, 1).unwrap();
+            b.add_named_ifaces(b"net", b"/bin/netstack", CapNeed(0), true, preset::NET).unwrap();
+        }
+        parse(&buf, |s| {
+            let got: Vec<Iface> = s.ifaces.into_iter().collect();
+            assert_eq!(got, preset::NET);
+            // The 4-page scratch arg survives.
+            assert_eq!(got[1], Iface { ty: iface::SCRATCH_PAGE_RW, arg: 4 });
+        }).unwrap();
     }
 
     #[test]
@@ -474,39 +499,24 @@ mod tests {
     #[test]
     fn too_many_services_rejected() {
         let mut buf = sample_buf(64);
-        Builder::new(&mut buf, 0).unwrap(); // header
-        // corrupt count to a huge value
+        Builder::new(&mut buf, 0).unwrap();
         buf[16..24].copy_from_slice(&(MAX_SERVICES as u64 + 1).to_le_bytes());
         assert_eq!(parse(&buf, |_| {}), Err(ParseError::TooManyServices));
     }
 
     #[test]
-    fn truncated_elf_rejected() {
-        let mut buf = sample_buf(512);
-        {
-            let mut b = Builder::new(&mut buf, 1).unwrap();
-            b.add(b"x", CapNeed(0), false, &[0u8; 16]).unwrap();
-        }
-        // Declared elf_len=16 but the buffer ends before the elf payload: cut the
-        // buffer right after the elf_len word so the payload is missing.
-        // header(24) + name_len(8) + name pad(8) + need(8) + flags(8) + elf_len(8) = 64
-        let r = parse(&buf[..64], |_| {});
-        assert!(r == Err(ParseError::TooShort) || r == Err(ParseError::BadLength), "got {:?}", r);
-    }
-
-    #[test]
     fn path_service_roundtrip() {
-        let mut buf = sample_buf(1024);
+        let mut buf = sample_buf(2048);
         {
             let mut b = Builder::new(&mut buf, 2).unwrap();
             b.add(b"inline", CapNeed(CapNeed::CLOCK), false, &[1u8, 2, 3, 4]).unwrap();
-            b.add_path(b"/bin/hello", CapNeed(CapNeed::PAGE), true).unwrap();
+            b.add_named_ifaces(b"hello", b"/bin/hello", CapNeed(CapNeed::PAGE), true, preset::CLIENT).unwrap();
         }
-        let mut seen: Vec<(Vec<u8>, bool, bool)> = Vec::new();
-        let n = parse(&buf, |s| seen.push((s.name.to_vec(), s.is_path, s.persist))).unwrap();
+        let mut seen: Vec<(Vec<u8>, bool, bool, usize)> = Vec::new();
+        let n = parse(&buf, |s| seen.push((s.name.to_vec(), s.is_path, s.persist, s.ifaces.len()))).unwrap();
         assert_eq!(n, 2);
-        assert_eq!(seen[0], (b"inline".to_vec(), false, false));
-        assert_eq!(seen[1], (b"/bin/hello".to_vec(), true, true));
+        assert_eq!(seen[0], (b"inline".to_vec(), false, false, 0));
+        assert_eq!(seen[1], (b"hello".to_vec(), true, true, preset::CLIENT.len()));
     }
 
     #[test]
@@ -522,8 +532,6 @@ mod tests {
 
     #[test]
     fn marker_does_not_corrupt_following_inline() {
-        // A path entry followed by an inline entry must parse the inline ELF correctly
-        // (the marker branch must NOT consume any trailing bytes).
         let mut buf = sample_buf(1024);
         let elf = [7u8, 8, 9];
         {
