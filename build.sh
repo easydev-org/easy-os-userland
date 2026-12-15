@@ -40,6 +40,10 @@ fetch_dep easy-os-servers
 LIBRT="$DEPS/easy-os-libeasyrt"
 STDC="$DEPS/easy-os-stdcompat"
 SRV="$DEPS/easy-os-servers"
+# Crates kept in-tree but EXCLUDED from the default workspace build (selftest /
+# demo scaffolding). They are not compiled unless explicitly requested via
+# EASY_SERVERS, so the product build never touches them.
+SELFTEST_CRATES="hello_rs virtio_gpu_rs virtio_input_rs vmm_rs wayland_compositor_rs wayland_client_rs desklaunch_rs sqboot sqtest_rs"
 
 # Servers are built via cargo (workspace at $SRV/Cargo.toml); target + codegen
 # flags live in $SRV/.cargo/config.toml.
@@ -97,6 +101,7 @@ for d in "$SRV"/*/; do
   [ -f "$d/src/main.rs" ] || continue
   name="$(basename "$d")"
   [ "$name" = "easyemu_vmm_rs" ] && { echo "[userland] skip $name (external rlib, excluded)"; continue; }
+  if [ -z "${EASY_SERVERS:-}" ] && [[ " $SELFTEST_CRATES " == *" $name "* ]]; then continue; fi
   if [ -n "${EASY_SERVERS:-}" ] && [[ " $EASY_SERVERS " != *" $name "* ]]; then continue; fi
   [[ " ${EASY_SKIP:-} " == *" $name "* ]] && continue
   if [ -x "$RELBIN/$name" ]; then
