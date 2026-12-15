@@ -157,6 +157,50 @@ pub mod preset {
     ];
 }
 
+/// True iff interface type `ty` is delivered as an **Endpoint capability** (SEND
+/// or RECV side of an IPC session). Only these participate in `find_endpoint_nth`
+/// ordinal numbering — regions, pages, devices and notifications do NOT.
+///
+/// This is the SINGLE source of truth for "what counts as an endpoint". init's
+/// `wire_iface` creates exactly one Endpoint cap per endpoint-kind iface, in list
+/// order, so a service's nth-of-Endpoint == the ordinal of that iface among the
+/// endpoint-kind entries of the SAME list. Both sides derive from this, so they
+/// can never disagree.
+pub const fn is_endpoint_iface(ty: u16) -> bool {
+    matches!(ty,
+        iface::CLIENT_EP_SEND | iface::CLIENT_EP_RECV
+        | iface::TCP_REQ_SEND | iface::TCP_REP_RECV
+        | iface::TCP_REQ_RECV | iface::TCP_REP_SEND
+        | iface::FS_REQ_SEND | iface::FS_REP_RECV)
+}
+
+/// The ordinal (0-based) of interface `ty` **among the endpoint-kind ifaces** of
+/// `list` — i.e. exactly the `nth` a service must pass to `find_endpoint_nth`.
+///
+/// This is the seL4-capDL-style fix for hand-coded `find_endpoint_nth(0/1/2/3)`:
+/// the service names the interface it wants, and the index is DERIVED from the
+/// same preset list init grants from — there is no second place to keep in sync.
+///
+/// Compile-time safety: use it in a `const` (e.g. `const N: usize =
+/// ep_nth(preset::FETCH, iface::FS_REQ_SEND)`). If `ty` is not an endpoint-kind
+/// iface of `list`, this panics at const-eval -> a COMPILE ERROR, so a service
+/// that references an interface its preset does not provide fails to build rather
+/// than silently hitting the wrong endpoint at runtime.
+pub const fn ep_nth(list: &[Iface], ty: u16) -> usize {
+    let mut k = 0usize;
+    let mut i = 0usize;
+    while i < list.len() {
+        if is_endpoint_iface(list[i].ty) {
+            if list[i].ty == ty {
+                return k;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    panic!("ep_nth: interface is not an endpoint-kind entry of this preset")
+}
+
 /// A borrowed, allocation-free view over a service's declared interfaces on the
 /// wire (packed as `u64` = `ty | arg<<32`). Decoded lazily from bytes so there is
 /// no alignment requirement on the manifest buffer.
@@ -432,6 +476,27 @@ mod tests {
 
     fn sample_buf(n: usize) -> Vec<u8> {
         vec![0u8; n]
+    }
+
+    #[test]
+    fn ep_nth_derives_from_preset() {
+        use crate::iface as I;
+        // FETCH = [TCP_REQ_SEND, TCP_REP_RECV, FS_CTL_PAGE_RW, FS_REQ_SEND, FS_REP_RECV]
+        // endpoint-kind ordinals: TCP_REQ_SEND=0, TCP_REP_RECV=1, FS_REQ_SEND=2, FS_REP_RECV=3
+        assert_eq!(ep_nth(preset::FETCH, I::TCP_REQ_SEND), 0);
+        assert_eq!(ep_nth(preset::FETCH, I::TCP_REP_RECV), 1);
+        assert_eq!(ep_nth(preset::FETCH, I::FS_REQ_SEND), 2);
+        assert_eq!(ep_nth(preset::FETCH, I::FS_REP_RECV), 3);
+        // NET = [NET_DEVICE, SCRATCH_PAGE_RW x4, TCP_REQ_RECV, TCP_REP_SEND]
+        // NET_DEVICE/SCRATCH are non-endpoint -> TCP_REQ_RECV=0, TCP_REP_SEND=1
+        assert_eq!(ep_nth(preset::NET, I::TCP_REQ_RECV), 0);
+        assert_eq!(ep_nth(preset::NET, I::TCP_REP_SEND), 1);
+        // VMM = [GUEST_RAM_REGION, DISK_REGION, FS_CTL_PAGE_RW, FS_REQ_SEND, FS_REP_RECV]
+        assert_eq!(ep_nth(preset::VMM, I::FS_REQ_SEND), 0);
+        assert_eq!(ep_nth(preset::VMM, I::FS_REP_RECV), 1);
+        // NETCLIENT = [TCP_REQ_SEND, TCP_REP_RECV]
+        assert_eq!(ep_nth(preset::NETCLIENT, I::TCP_REQ_SEND), 0);
+        assert_eq!(ep_nth(preset::NETCLIENT, I::TCP_REP_RECV), 1);
     }
 
     #[test]
