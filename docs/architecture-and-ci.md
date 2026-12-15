@@ -101,7 +101,39 @@ GitHub Actions (manual trigger — Actions tab → *regress* → Run workflow):
    require `/dev/kvm` (no TCG fallback), run the full suite, upload serial logs on
    failure.
 
-The suite (14 tests) covers: fs read, minix read/write, IDL RPC, concurrent fs
+The suite (15 tests) covers: fs read, minix read/write, IDL RPC, concurrent fs
 (2 tests), net (TCP to a host echo), simplefetch (real example.org), per-client
 sessions, named-service discovery, liveness (peer-death/timeout), crashed-client
-reaping, service auto-restart, and named-session routing.
+reaping, service auto-restart, named-session routing, and the desktop chain
+(GPU/input/compositor/client). The two concurrent-fs tests are load-sensitive
+stress tests and get a single retry on a loaded runner.
+
+### base-linux: running easyos natively on Linux (direction 2)
+
+The same easyos programs — same source, same `easyrt` typed API — build and run
+as **ordinary Linux processes**, with no hypervisor/QEMU. The seam is `easyrt`'s
+single unsafe primitive (`sys::raw3`/`raw4`), whose body is cfg-switched by target:
+`int $0x80` on the microkernel, a real `syscall` to a Linux-primitive dispatcher
+on `x86_64-unknown-linux-gnu`. Endpoint/session → `AF_UNIX SOCK_SEQPACKET`,
+shared page → `memfd`+`mmap`, notification → `eventfd`, capability → an fd,
+`spawn` → `fork`+`execveat` of a memfd image (caps pinned to fixed fd ranges and
+rebuilt by `adopt()`), name-based caps (`endpoint_named`) → an FNV name table.
+Programs use `easyrt::easy_entry!(main)` (a no-op on the kernel) so one source
+serves both worlds. Full design: `easy-os-easyrt/base-linux.md`.
+
+Run it (no KVM needed):
+
+```sh
+cd build/deps/easy-os-easyrt && bash tests/base_linux_regress.sh   # 6 datapath tests
+cd build/deps/easy-os-servers && bash tests/base_linux_a4.sh       # the REAL calcserver, native
+```
+
+CI: the servers `regress` workflow has a second job, **base-linux**, that runs
+`base_linux_a4.sh` on the standard runner (no KVM/qemu): it builds the actual
+`calcserver_rs` for linux-gnu, spawns it as a Linux process, and drives the real
+typed IDL RPC (add/mul) — `BASELINUX_A4_PASS`. The `easy-os-easyrt` repo also has
+its own `base-linux` workflow for the six datapath tests.
+
+Honest ceiling: base-linux has no kernel-enforced capabilities and cannot map
+memory into another process's address space, so it is a **development / CI /
+debug** platform, not a security boundary.
