@@ -129,6 +129,7 @@ pub mod iface {
     // Filesystem channel (control page + req/rep endpoints)
     pub const FS_CTL_PAGE_RW: u16 = 19;     // fs control page (RW; fs session control page)
     pub const FS_OPEN_SEND: u16 = 20;       // fs client: OPEN-session endpoint (SEND)
+    pub const BLK_DATA_RW: u16 = 21;        // shared block-DMA page (blk<->fs), RW
     // Hypervisor
     pub const GUEST_RAM_REGION: u16 = 22;   // guest RAM region (RW)
     pub const DISK_REGION: u16 = 23;        // disk region (RW)
@@ -164,6 +165,7 @@ pub const IFACE_NAMES: &[(&str, u16)] = &[
     ("tcp-rep-send",       iface::TCP_REP_SEND),
     ("fs-ctl-page-rw",     iface::FS_CTL_PAGE_RW),
     ("fs-open-send",       iface::FS_OPEN_SEND),
+    ("blk-data-rw",        iface::BLK_DATA_RW),
     ("guest-ram-region",   iface::GUEST_RAM_REGION),
     ("disk-region",        iface::DISK_REGION),
 ];
