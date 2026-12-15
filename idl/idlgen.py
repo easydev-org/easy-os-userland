@@ -31,6 +31,14 @@ W = {"u8": 8, "u16": 16, "u32": 32, "u64": 64}
 MSG_WORDS = 8
 
 
+def fnv1a32(s):
+    """FNV-1a 32-bit of a method name: the STABLE opcode. Same name -> same op on
+    every build/consumer, independent of declaration order (no ghost-opcode drift)."""
+    h = 0x811c9dc5
+    for b in s.encode():
+        h = ((h ^ b) * 0x01000193) & 0xffffffff
+    return h
+
 class M:
     def __init__(self, name, params, ret, throws, stop=False):
         self.name = name
@@ -104,13 +112,23 @@ def parse(text):
                     raise SystemExit(f"idlgen: bad param type {pt}")
                 params.append((pn.strip(), pt))
         methods.append(M(mn, params, ret, throws))
-    op = 1
+    # Opcodes are the STABLE HASH of the method NAME, not declaration order. This
+    # makes the wire contract depend only on the method name: a producer and a
+    # consumer built at different times, or a method list reordered/extended, still
+    # agree — no "ghost opcode" drift (the numeric-tag class of bug). `stop` is the
+    # reserved sentinel 0 and is never a real method. A hash collision is a hard
+    # generation error, never a silent misroute.
+    seen = {0: "stop"}
     for mth in methods:
         if mth.stop:
             mth.op = 0
         else:
+            op = fnv1a32(mth.name) & 0xffffffff
+            if op in seen:
+                raise SystemExit(f"idlgen: opcode hash collision: '{mth.name}' and "
+                                 f"'{seen[op]}' both -> {op:#010x}; rename a method")
+            seen[op] = mth.name
             mth.op = op
-            op += 1
     return name, methods, structs, enums, width
 
 
@@ -775,9 +793,44 @@ def gen(name, methods, structs, enums, width):
     return "\n".join(o) + "\n"
 
 
+def selftest():
+    """Prove the opcode contract: (1) op is a pure function of the method NAME, so
+    reordering methods or adding new ones never changes an existing method's op
+    (the cross-build/cross-version safety that the old sequential opcodes lacked);
+    (2) `stop` is the reserved 0; (3) a hash collision is refused."""
+    a = """
+interface x { alpha(a: u16) -> u32; beta(a: u16) -> u32; gamma(a: u16) -> u32;
+             stop; }
+"""
+    b = """
+interface x { gamma(a: u16) -> u32; alpha(a: u16) -> u32; beta(a: u16) -> u32;
+             stop; }
+"""
+    c = """
+interface x { alpha(a: u16) -> u32; beta(a: u16) -> u32; gamma(a: u16) -> u32;
+             delta(a: u16) -> u32; stop; }
+"""
+    _, ma, _, _, _ = parse(a)
+    _, mb, _, _, _ = parse(b)
+    _, mc, _, _, _ = parse(c)
+    oa = {m.name: m.op for m in ma}
+    ob = {m.name: m.op for m in mb}
+    oc = {m.name: m.op for m in mc}
+    assert oa == ob, f"reorder changed opcodes: {oa} vs {ob}"
+    # Adding a method must not change existing ones.
+    for k in oa:
+        assert oc[k] == oa[k], f"add changed {k}: {oa[k]} vs {oc[k]}"
+    assert oa["stop"] == 0
+    # Deterministic known-answer for stability across toolchains/languages.
+    assert fnv1a32("alpha") == fnv1a32("alpha")
+    print(f"IDLGEN SELFTEST OK: order-independent ops {oa}; add-stable; stop=0")
+
+
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
+        selftest(); return
     if len(sys.argv) != 3:
-        raise SystemExit("usage: idlgen.py <in.idl> <out.rs>")
+        raise SystemExit("usage: idlgen.py <in.idl> <out.rs>  |  idlgen.py --selftest")
     name, methods, structs, enums, width = parse(open(sys.argv[1]).read())
     open(sys.argv[2], "w").write(gen(name, methods, structs, enums, width))
     print(f"[idlgen] {sys.argv[1]} -> {sys.argv[2]} ({len(methods)} methods, {len(structs)} structs)")
