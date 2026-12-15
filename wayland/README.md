@@ -17,7 +17,7 @@ It is `no_std` and `#![forbid(unsafe_code)]`, and builds on the host for testing
 ## How it maps onto easyos
 
 The Wayland wire format is preserved exactly (standard compatibility). The
-*transport* uses `libeasyrt`: an Endpoint capability is a client connection,
+*transport* uses `easyrt`: an Endpoint capability is a client connection,
 `sendv`/`recvv` carry the word stream, `send_cap` transfers an fd-equivalent
 (a capability, e.g. a shared-memory region for `wl_shm`), and `map_shared`
 exposes buffer pixels. See `../docs/wayland-design.md`.
@@ -33,7 +33,7 @@ cargo test
 - [x] wire codec (all argument kinds) — tested
 - [x] core interface schemas (display/registry/callback/compositor/shm/surface)
 - [x] object table + dispatch
-- [x] compositor server (`../servers/wayland_compositor_rs`) wiring this to `libeasyrt` IPC
+- [x] compositor server (`../servers/wayland_compositor_rs`) wiring this to `easyrt` IPC
 - [x] client-side Connection + a Rust Wayland client (`../servers/wayland_client_rs`)
 - [x] verified end-to-end on easyos: client drives the standard wire sequence over
       capability IPC; compositor composites into a scanout page (boot test PASS)

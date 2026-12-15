@@ -3,7 +3,7 @@
 ## The core decision: three layers, two protocols
 
 easyos has its own **IDL** (`userland/idl/*.idl` → `pack_*/unpack_*`, a compact
-custom RPC used over `libeasyrt` IPC). Wayland has its **own wire protocol** (a
+custom RPC used over `easyrt` IPC). Wayland has its **own wire protocol** (a
 32-bit word stream with fd passing, spoken by every Wayland client/toolkit).
 
 These are **different protocols for different jobs** and must not be conflated:
@@ -11,12 +11,12 @@ These are **different protocols for different jobs** and must not be conflated:
 | Layer | Purpose | Mechanism |
 |---|---|---|
 | Wayland wire | client ↔ compositor (must stay standard) | `wayland/src/wire.rs` — byte-exact codec |
-| libeasyrt transport | move those bytes + caps between tasks | `sendv`/`recvv`, `send_cap`, `map_shared` |
+| easyrt transport | move those bytes + caps between tasks | `sendv`/`recvv`, `send_cap`, `map_shared` |
 | easyos IDL | compositor ↔ *our own* internal servers (input, render, ...) | `idlgen.py` RPC |
 
 **Why not express Wayland in our IDL?** That would throw away Wayland
 compatibility — a stock client/toolkit speaks the standard wire format, not our
-IDL. So the Wayland *protocol* is implemented natively (`wire.rs`), and libeasyrt
+IDL. So the Wayland *protocol* is implemented natively (`wire.rs`), and easyrt
 is used only as the *transport* underneath it. Our IDL is used **inside** the
 system, between our own servers, where compatibility does not matter.
 
@@ -35,9 +35,9 @@ kernel object, which is why the fit is natural:
 kernel already does natively and more safely than an fd (the recipient gets a
 revocable, rights-scoped capability, not an ambient fd number).
 
-## Message transport over `libeasyrt`
+## Message transport over `easyrt`
 
-`libeasyrt` IPC carries up to `MSG_WORDS` (8) u64 words per message, with at most
+`easyrt` IPC carries up to `MSG_WORDS` (8) u64 words per message, with at most
 one capability transferred alongside. A Wayland message is a small word stream:
 
 * The common case (≤ 8 words) is one `sendv(ep, words)` — no fragmentation.
@@ -54,7 +54,7 @@ Phase 1 (this repo, in progress):
 - [x] `proto.rs` — wl_display / wl_registry / wl_callback / wl_compositor /
       wl_shm / wl_shm_pool / wl_buffer / wl_surface opcode+arg schema
 - [x] `objects.rs` — server object registry + dispatch
-- [ ] `compositor/` — a ring-3 compositor server wiring the above to `libeasyrt`
+- [ ] `compositor/` — a ring-3 compositor server wiring the above to `easyrt`
       IPC (endpoint = client connection, region cap = wl_shm pool)
 - [ ] software scanout: blit ARGB8888 buffers to a framebuffer / virtio-gpu
 

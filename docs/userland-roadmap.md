@@ -54,8 +54,8 @@ Tcb / SchedContext / VSpace / Vcpu / Frame / ClockPage`。
 - 用户段统一链接在 `USER_BASE = 0x8000000000`（512 GiB），**所有程序同基址**，
   所以一个地址空间一次只能装一个这样的 ELF 布局（除非用 VSpace 组合，见 §4）。
 
-### 1.3 userland 运行时（`easy-os-libeasyrt`）
-`libeasyrt` = 上述 syscall 的类型化安全封装（唯一 `unsafe`）。高层封装包括：
+### 1.3 userland 运行时（`easy-os-easyrt`）
+`easyrt` = 上述 syscall 的类型化安全封装（唯一 `unsafe`）。高层封装包括：
 `spawn / thread_create / call / reply / rpc / serve / send_cap / region_* /
 create_notification / irq_bind / map_shared / clock_* / find_cap_*`。
 **没有**任何文件/套接字/进程相关的封装——因为它下面就没有这些 syscall。
@@ -93,7 +93,7 @@ create_notification / irq_bind / map_shared / clock_* / find_cap_*`。
 | 路线 | 含义 | 代价 | 和 easyos 理念的关系 |
 |---|---|---|---|
 | **A. 系统调用兼容层（WSL1 / Linuxulator 式）** | 让**未修改的 Linux/FreeBSD 二进制**直接跑在 easyos 上：实现一个 `sys_*` 翻译层，把 `open/read/mmap/fork/socket` 映射到内核能力 + server | **极大**：要 100+ 个 syscall 语义、VFS、网络栈、信号、进程树、`/proc`、`/dev`… 等于在微内核上重造一个内核 ABI | 违背微内核"无 POSIX"的立身之本；且与现有 VMM 思路重叠 |
-| **B. 用户态兼容库（musl-on-easyos / newlib port 式）** | 让**源码**可以用接近 POSIX 的 API 重新编译到 easyos（自己写一个 `libc` 外壳，底座是 libeasyrt） | **中**：只需实现 libc 的**子集**，一个 `open` 就翻译成"向 fs server 发 IPC 要一个 handle 能力" | 契合：能力语义天然比 fd 更强；生态源码可复用 |
+| **B. 用户态兼容库（musl-on-easyos / newlib port 式）** | 让**源码**可以用接近 POSIX 的 API 重新编译到 easyos（自己写一个 `libc` 外壳，底座是 easyrt） | **中**：只需实现 libc 的**子集**，一个 `open` 就翻译成"向 fs server 发 IPC 要一个 handle 能力" | 契合：能力语义天然比 fd 更强；生态源码可复用 |
 
 ### 2.2 诚实结论
 
@@ -166,7 +166,7 @@ create_notification / irq_bind / map_shared / clock_* / find_cap_*`。
 不需要 docker——**OCI 镜像就是 tar+gzip+JSON**，纯 Rust 可解（`ruzstd` 你已经在 hypervisor 侧用了 zstd）。
 
 ### 3.6 现有可复用的（别重造）
-- **IPC/RPC**：`libeasyrt` 的 `call/reply/serve/rpc` + `idl/idlgen.py` 已经是一套 IDL→RPC 生成器，
+- **IPC/RPC**：`easyrt` 的 `call/reply/serve/rpc` + `idl/idlgen.py` 已经是一套 IDL→RPC 生成器，
   新 server 都应该用它（calc/capd 已是范例）
 - **异步**：stdcompat 的 `block_on` + executor（Phase A 已有）
 - **分配器**：Bump（需补 free）
@@ -254,7 +254,7 @@ P2  ⑦ 镜像分发（OCI tar 拉取 → VFS）
 ## 附：现状证据索引
 - syscall 面：`easy-os-kernel/src/idt.rs`（SYS_* 常量与分派）
 - 任务/地址空间：`easy-os-kernel/src/{sched,user}.rs`（`MAX_TASKS=64`、独立 CR3、无 COW、`THREAD_CREATE` 共享 CR3、`MAP_INTO`）
-- 运行时：`easy-os-libeasyrt/src/lib.rs`（唯一的 unsafe 层；无 fs/socket/process 封装）
+- 运行时：`easy-os-easyrt/src/lib.rs`（唯一的 unsafe 层；无 fs/socket/process 封装）
 - 兼容层：`easy-os-stdcompat/src/lib.rs`（tokio 风味 no_std；io/process/env 多为桩）
 - 服务清单：`easy-os-servers/*/src/main.rs`（init/easyfs/virtio_*/wayland_*/consoleserver/timerserver/vmm_rs/easyemu_vmm_rs）
 - 声明式配置：`manifest/src/lib.rs` + `idl/`（IDL→RPC 生成器）

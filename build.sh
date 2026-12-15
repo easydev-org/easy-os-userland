@@ -2,7 +2,7 @@
 # easy-os-userland — pure build orchestrator (NO vendored library code; NO submodules).
 #
 # The actual user-space libraries and programs live in their own repos:
-#   easydev-org/easy-os-libeasyrt   -> src/lib.rs        (the runtime syscall wrappers)
+#   easydev-org/easy-os-easyrt   -> src/lib.rs        (the runtime syscall wrappers)
 #   easydev-org/easy-os-stdcompat   -> src/lib.rs        (no_std tokio-compat layer)
 #   easydev-org/easy-os-servers     -> <name>/src/main.rs (the servers/drivers/programs)
 # This repo keeps only the glue: idl/, wayland/, manifest/, docs/ and this script.
@@ -33,11 +33,11 @@ fetch_dep() {
   fi
 }
 echo "[userland] fetching deps into $DEPS (no submodules, no vendored copies)"
-fetch_dep easy-os-libeasyrt
+fetch_dep easy-os-easyrt
 fetch_dep easy-os-stdcompat
 fetch_dep easy-os-servers
 
-LIBRT="$DEPS/easy-os-libeasyrt"
+LIBRT="$DEPS/easy-os-easyrt"
 STDC="$DEPS/easy-os-stdcompat"
 SRV="$DEPS/easy-os-servers"
 # Crates kept in-tree but EXCLUDED from the default workspace build (selftest /
@@ -70,7 +70,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # Build all servers with CARGO (each server is its own crate in the workspace at
-# $SRV/Cargo.toml). All shared crates (libeasyrt, stdcompat, manifest, wayland,
+# $SRV/Cargo.toml). All shared crates (easyrt, stdcompat, manifest, wayland,
 # smoltcp, miniz_oxide) are pinned by GIT in the workspace's [workspace.dependencies]
 # — no local relative paths, so the workspace builds from any checkout. A new
 # server is just a new member crate, no edits here.

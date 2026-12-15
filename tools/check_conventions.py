@@ -8,10 +8,10 @@ violation so CI/build fails fast.
   R1 NO_RAW_SHARED_PTR : a server must not dereference a shared page/region with
         raw pointer arithmetic (`*p.add(..)`, `as *mut u8` on a shared buffer,
         `core::slice::from_raw_parts` over a shared page). Use
-        `libeasyrt::SharedPage` / `SharedBuffer` (as_slice/as_mut_slice) instead.
+        `easyrt::SharedPage` / `SharedBuffer` (as_slice/as_mut_slice) instead.
         MMIO/DMA inside ring-3 DRIVERS is exempt (see DRIVER_ALLOW).
   R2 NO_BARE_PROTOCOL   : a server that serves requests should use the IDL
-        (`dispatch*`/`serve*`) or `libeasyrt` `serve`/`Session` — not hand-rolled
+        (`dispatch*`/`serve*`) or `easyrt` `serve`/`Session` — not hand-rolled
         `e::recv`/`e::send` word protocols with magic opcodes. Legacy servers are
         in LEGACY_ALLOW until migrated.
   R3 UNSAFE_JUSTIFIED   : every `unsafe` block/line must carry a justification
@@ -35,7 +35,7 @@ DRIVER_ALLOW = {
     "virtio_blk_rs", "virtio_gpu_rs", "virtio_input_rs", "virtio_net_rs",
     "netstack_rs", "vmm_rs", "easyemu_vmm_rs",
 }
-# Servers not yet migrated to IDL/libeasyrt serve loops (tracked for migration).
+# Servers not yet migrated to IDL/easyrt serve loops (tracked for migration).
 LEGACY_ALLOW = {
     "bootinit_rs", "init_rs", "desklaunch_rs", "servman_rs", "servman_test_rs",
     "minixfs_rs", "sqfs_rs", "sqboot", "sqtest_rs", "m2test_rs", "m3argv_rs",

@@ -8,7 +8,7 @@ granted and communicate by IPC.
 ## Layout
 
 ```
-libeasyrt/        no_std Rust user-space runtime (the only place `unsafe` lives):
+easyrt/        no_std Rust user-space runtime (the only place `unsafe` lives):
                 typed syscalls, IPC, cap passing, shared pages/regions, spawn.
 servers/        capability-native servers (console, timer, calc, shm, caps, ...).
 wayland/        a NATIVE Wayland implementation (no libwayland): wire codec,

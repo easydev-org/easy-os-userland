@@ -323,14 +323,14 @@ def gen(name, methods, structs, enums, width):
         # client-side type: buffer param is &[u8]; region param is &SharedBuffer
         if t == "cap": return "CapSlot"
         if t == "buffer": return "&[u8]"
-        if t == "region": return "&::libeasyrt::SharedBuffer"
+        if t == "region": return "&::easyrt::SharedBuffer"
         return t
 
     def repr_s(t):
         # server-side type: buffer is owned Buffer; region is a mapped SharedBuffer
         if t == "cap": return "CapSlot"
         if t == "buffer": return "&[u8]"
-        if t == "region": return "::libeasyrt::SharedBuffer"
+        if t == "region": return "::easyrt::SharedBuffer"
         return t
 
     # ---- per-method arg encoders ----
@@ -456,10 +456,10 @@ def gen(name, methods, structs, enums, width):
     a("    /// buffer cap is attached as the input capability and its length appended")
     a("    /// as the last word; the server maps the SAME pages. Default impl over")
     a("    /// rpc_v_caps so it works with any Session-like transport.")
-    a("    fn call_buffer(&self, op: u32, words: &[u64], buf: &::libeasyrt::SharedBuffer) -> u64 {")
-    a("        let mut inw = [0u64; ::libeasyrt::MSG_WORDS - 1];")
+    a("    fn call_buffer(&self, op: u32, words: &[u64], buf: &::easyrt::SharedBuffer) -> u64 {")
+    a("        let mut inw = [0u64; ::easyrt::MSG_WORDS - 1];")
     a("        let mut n = 0usize;")
-    a("        for &w in words.iter().take(::libeasyrt::MSG_WORDS - 2) { inw[n] = w; n += 1; }")
+    a("        for &w in words.iter().take(::easyrt::MSG_WORDS - 2) { inw[n] = w; n += 1; }")
     a("        inw[n] = buf.len() as u64; n += 1;")
     a("        let mut out = [0u64; 1];")
     a("        let _ = self.rpc_v_caps(op, &inw[..n], &[buf.cap_slot()], &mut out, &mut []);")
@@ -485,7 +485,7 @@ def gen(name, methods, structs, enums, width):
                 raise SystemExit("idlgen: at most one region/buffer param per method")
             bp, bt = shbuf[0]
             a(f"    fn {mth.name}(&self, {sig}) -> {repr(rt)} {{")
-            a("        let mut words = [0u64; ::libeasyrt::MSG_WORDS - 2];")
+            a("        let mut words = [0u64; ::easyrt::MSG_WORDS - 2];")
             idx = 0
             for pn, pt in scalar_params:
                 if pt == "cap":
@@ -498,7 +498,7 @@ def gen(name, methods, structs, enums, width):
             if bt == "buffer":
                 a(f"        words[{idx}] = {bp}.len() as u64;")
                 idx += 1
-                a(f"        let mut __sb = match ::libeasyrt::SharedBuffer::create(if {bp}.is_empty() {{ 1 }} else {{ {bp}.len() }}) {{ Some(b) => b, None => return Default::default() }};")
+                a(f"        let mut __sb = match ::easyrt::SharedBuffer::create(if {bp}.is_empty() {{ 1 }} else {{ {bp}.len() }}) {{ Some(b) => b, None => return Default::default() }};")
                 a(f"        __sb.as_mut_slice()[..{bp}.len()].copy_from_slice({bp});")
                 a(f"        let reply = self.call_buffer(Op::{mth.name.capitalize()}.code(), &words[..{idx}], &__sb);")
             else:
@@ -519,7 +519,7 @@ def gen(name, methods, structs, enums, width):
             if mth.throws:
                 a(f"    fn {mth.name}(&self, {sig}) -> Result<{rt}, Error> {{")
                 a(f"        let inw = enc_{mth.name}({call_args});")
-                a("        let mut out = [0u64; ::libeasyrt::MSG_WORDS];")
+                a("        let mut out = [0u64; ::easyrt::MSG_WORDS];")
                 a(f"        let n = self.rpc_v(Op::{mth.name.capitalize()}.code(), &inw, &mut out);")
                 a("        if n == 0 { return Err(Error::" + errs[0] + "); }")
                 a("        let st = (out[0] >> 56) as u8;")
@@ -534,7 +534,7 @@ def gen(name, methods, structs, enums, width):
             else:
                 a(f"    fn {mth.name}(&self, {sig}) -> {repr(rt)} {{")
                 a(f"        let inw = enc_{mth.name}({call_args});")
-                a("        let mut out = [0u64; ::libeasyrt::MSG_WORDS];")
+                a("        let mut out = [0u64; ::easyrt::MSG_WORDS];")
                 if has_cap(mth):
                     # Collect cap-param slots into in_caps (declaration order).
                     cap_params = [pn for pn, pt in mth.params if pt == "cap"]
@@ -559,8 +559,8 @@ def gen(name, methods, structs, enums, width):
                 a(f"    fn {mth.name}(&self, {sig}) -> Result<{rt}, Error> {{")
                 a(f"        let reply = self.rpc(Op::{mth.name.capitalize()}.code(), args_{mth.name}({call_args}));")
                 a("        #[allow(unreachable_patterns)]")
-                a("        match ::libeasyrt::reply_status(reply) {")
-                decv = f"unpack_{rt}(::libeasyrt::reply_value(reply) as u32)" if is_packable(rt) else f"::libeasyrt::reply_value(reply) as {rt}"
+                a("        match ::easyrt::reply_status(reply) {")
+                decv = f"unpack_{rt}(::easyrt::reply_value(reply) as u32)" if is_packable(rt) else f"::easyrt::reply_value(reply) as {rt}"
                 a(f"            0 => Ok({decv}),")
                 for i, e in enumerate(errs, 1):
                     a(f"            {i} => Err(Error::{e}),")
@@ -606,11 +606,11 @@ def gen(name, methods, structs, enums, width):
         rt = mth.ret
         if mth.throws:
             encv = f"pack_{rt}(v) as u64" if is_packable(rt) else f"(v as u64)"
-            a(f"        {mth.op} => {{ let t = split_{mth.name}(arg); let r = srv.{mth.name}({call}); Some(match r {{ Ok(v) => ::libeasyrt::reply_ok({encv}), Err(e) => ::libeasyrt::reply_err(e as u8) }}) }},")
+            a(f"        {mth.op} => {{ let t = split_{mth.name}(arg); let r = srv.{mth.name}({call}); Some(match r {{ Ok(v) => ::easyrt::reply_ok({encv}), Err(e) => ::easyrt::reply_err(e as u8) }}) }},")
         else:
             encv = f"pack_{rt}(srv.{mth.name}({call})) as u64" if is_packable(rt) else f"(srv.{mth.name}({call}) as u64)"
             a(f"        {mth.op} => {{ let t = split_{mth.name}(arg); Some({encv}) }},")
-    a("        _ => Some(::libeasyrt::reply_err(255)),")
+    a("        _ => Some(::easyrt::reply_err(255)),")
     a("    }")
     a("}")
     a("")
@@ -633,7 +633,7 @@ def gen(name, methods, structs, enums, width):
                 decls.append(a_len)
                 decls.append(f"let mut buf_{pn} = [0u8; 56];")
                 decls.append(f"let mut i = 0usize; while i < n_{pn}.min(56) {{ buf_{pn}[i] = ({arr}[{idx} + 1 + i/8] >> ((i % 8) * 8)) as u8; i += 1; }}")
-                decls.append(f"let {pn} = ::libeasyrt::Buffer::from_bytes(&buf_{pn}[..n_{pn}.min(56)]);")
+                decls.append(f"let {pn} = ::easyrt::Buffer::from_bytes(&buf_{pn}[..n_{pn}.min(56)]);")
                 args.append(pn)
                 idx += 8
             elif is_struct(pt) and wide_struct(pt):
@@ -731,7 +731,7 @@ def gen(name, methods, structs, enums, width):
         a("    let _ = in_cap;")
         a("    if inw.is_empty() { return None; }")
         a("    let __buflen = inw[inw.len() - 1] as usize;")
-        a("    let __sh = ::libeasyrt::recv_buffer(__buflen)?;")
+        a("    let __sh = ::easyrt::recv_buffer(__buflen)?;")
         a("    match op {")
         for mth in region_methods:
             a(f"        {mth.op} => {{")
