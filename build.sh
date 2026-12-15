@@ -40,10 +40,9 @@ fetch_dep easy-os-servers
 LIBRT="$DEPS/easy-os-easyrt"
 STDC="$DEPS/easy-os-stdcompat"
 SRV="$DEPS/easy-os-servers"
-# Crates kept in-tree but EXCLUDED from the default workspace build (selftest /
-# demo scaffolding). They are not compiled unless explicitly requested via
-# EASY_SERVERS, so the product build never touches them.
-SELFTEST_CRATES="hello_rs virtio_gpu_rs virtio_input_rs vmm_rs wayland_compositor_rs wayland_client_rs desklaunch_rs sqboot sqtest_rs"
+# All in-workspace crates build. easyemu_vmm_rs needs an external easyemu_vmm rlib
+# (not a git dep) and is skipped explicitly below.
+SELFTEST_CRATES=""
 
 # Servers are built via cargo (workspace at $SRV/Cargo.toml); target + codegen
 # flags live in $SRV/.cargo/config.toml.
