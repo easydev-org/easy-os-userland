@@ -54,15 +54,21 @@ arrives as a separate module. (The old in-kernel self-test cascade was removed.)
 ## What builds (crate inventory)
 
 `easy-os-servers` is one cargo workspace. **Every crate except `easyemu_vmm_rs`
-builds from a clean checkout** (the product build produces 31 programs):
+builds from a clean checkout** (the product build produces 30 programs):
 
 - **Product servers/drivers**: `bootinit_rs`, `init_rs` (declarative spawn +
   supervision), `virtio_blk_rs`, `sqfs_rs` (read-only squashfs), `minixfs_rs`
   (read/write minix), `netstack_rs` (TCP client + ICMP), `switchctl_rs`.
-- **Feature programs (now in the workspace, ready to wire into boot)**:
-  `virtio_gpu_rs`, `virtio_input_rs` (GPU/input drivers), `wayland_compositor_rs`,
-  `wayland_client_rs` (native Wayland), `desklaunch_rs` (desktop launcher),
-  `vmm_rs` (userspace VMM), `sqboot`, `sqtest_rs`, `hello_rs`.
+- **Desktop chain (wired into boot via init + `/etc/manifest`)**: `virtio_gpu_rs`
+  (virtio-gpu scanout driver), `virtio_input_rs` (virtio-input driver),
+  `wayland_compositor_rs` (native Wayland compositor), `wayland_client_rs`
+  (native Wayland client). init reads the manifest, loads them from the squashfs
+  rootfs, and grants each exactly its preset's interfaces — every capability is
+  tagged and resolved BY NAME, so grant order is irrelevant. There is no separate
+  launcher: init IS the desktop bring-up (the old `desklaunch_rs` was an ordinal-
+  wiring duplicate and was deleted).
+- **Other feature programs (in the workspace)**: `vmm_rs` (userspace VMM),
+  `sqboot`, `sqtest_rs`, `hello_rs`.
 - **Test/demo harnesses** (driven by `tests/`): `fsver`, `minixver`, `idlver`,
   `sessionver`, `namever`, `livever`, `reapver`, `resolverver`, `routever`,
   `calc{server,client}_rs`, `skeletondemo`, `fsconcver`, `fsconcwver`, `tcpver`,
@@ -70,8 +76,11 @@ builds from a clean checkout** (the product build produces 31 programs):
 - **`easyemu_vmm_rs` is the ONE exclusion**: it links an external `easyemu_vmm`
   rlib that is not a git dependency, so it cannot build from a clean checkout.
 
-The feature programs build and are packaged, but are not yet wired into the
-default boot manifest (that happens as the desktop/GPU/VMM chain is activated).
+The desktop chain IS wired into boot and verified: `tests/desktop_regress.sh`
+boots bootinit -> init -> manifest with `virtio-gpu` + `virtio-keyboard` and
+asserts the GPU scans out, the input driver comes up, the compositor composites a
+client frame, and the GPU presents the signalled frame (DESKTOP_ALL_PASS). The VMM
+chain remains a standalone feature program not part of the default manifest.
 
 ## Testing & CI
 
