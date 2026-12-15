@@ -42,3 +42,45 @@ The `wayland` codec also builds and unit-tests on the host:
 ```
 cd wayland && cargo test
 ```
+## Capability model (no numeric IDs anywhere)
+
+Every endpoint, page, region, device and notification is a **capability**
+(object id + a name tag), resolved through the capability table. There are **no
+numeric endpoint ids**. A service finds a boot-granted endpoint **by name**
+(`e::endpoint_named(b"fs-open")`), not by an index; the kernel resolves it via the
+cap's name tag (`SYS_CAP_FIND_NAME`). Re-granting a named cap keeps its name
+(`SYS_CAP_COPY` inherits it), so a forgotten re-tag can never make an endpoint
+unresolvable. See `docs/writing-a-server.md` §9 and the kernel `docs/KERNEL-ABI.md`
+"Name-based capabilities".
+
+## Interfaces & routing
+
+- **Manifest** (`manifest` crate) declares services with NAMED capability
+  interfaces (`iface` / `preset`) and, for inter-service sessions, `provides` /
+  `wants` **session names**. `init` wires them BY NAME — it never interprets a
+  service's protocol (the Genode `<provides>`/`<route>` model). Any two
+  components, built independently, interconnect by the shared name.
+- **IDL** (`idl/`) generates typed RPC (structs, enums, codecs, dispatch) from a
+  `.idl`; opcodes are the **stable hash of the method name** (not declaration
+  order), so producer and consumer agree across builds. `idlgen.py --selftest`
+  proves order-independence.
+
+## Testing & CI
+
+The full regression runs on GitHub Actions (KVM required, no TCG) — see
+`docs/writing-a-server.md` §10. Locally:
+
+```sh
+export EASY_KERNEL=/path/to/easy-os-kernel   # has build/kernel.elf + testprog/mkmanifest.py
+export EASY_USERLAND=$PWD                     # this repo
+cd build/deps/easy-os-servers && bash tests/run_regress.sh
+```
+
+(The test scripts require `EASY_KERNEL`/`EASY_USERLAND`; there is no `/root`
+default.)
+
+## Kernel self-tests — removed
+
+The kernel no longer carries an in-kernel self-test cascade or embedded
+test/guest images; the product kernel embeds **no** user programs (init arrives
+via `-initrd`). All validation is the userspace QEMU regressions above.

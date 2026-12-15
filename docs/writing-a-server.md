@@ -140,3 +140,51 @@ You do not implement any of this — it is in the runtime + kernel.
 - [ ] per-client state keyed by `req.session`, not global
 - [ ] `tests/run_one.sh <crate>` passes
 - [ ] a `*_regress.sh` added to the suite if it composes with other services
+## 9. Finding your endpoints BY NAME (order-independent)
+
+Boot-granted endpoints are resolved **by name**, never by a table index. A service
+gets its endpoint like this:
+
+```rust
+// The service declares the session names it is given (matches its manifest).
+let open_ep = e::endpoint_named(manifest::endpoint::INIT_FS_REQ)   // "fs-open"
+    .expect("fs-open endpoint not granted");
+
+// Or, when the name is computed from a preset interface:
+let net_req = e::endpoint_named(manifest::ep_name(manifest::iface::TCP_REQ_SEND).as_bytes());
+```
+
+Why names, not indices: a grant's position in the capability table depends on
+grant order, which you do not control and which changes as the manifest evolves.
+A name is stable. The kernel resolves `endpoint_named` via a per-cap name tag
+(`SYS_CAP_FIND_NAME`), so reordering grants never breaks you.
+
+**When YOU re-grant an endpoint to a child** (a launcher spawning workers), tag it
+with `cap_copy_named` so the child can find it by name:
+
+```rust
+let slot = e::cap_slot_named(0, manifest::endpoint::INIT_FS_REQ)  // your own slot
+    .expect("no fs-open cap");
+e::cap_copy_named(slot, child_tid, e::CAP_SEND | e::CAP_GRANT, manifest::endpoint::REQ)
+    .expect("grant failed");
+// child now: e::endpoint_named(manifest::endpoint::REQ)
+```
+
+Plain `cap_copy` also works for endpoints (the new cap **inherits** the source's
+name), but `cap_copy_named` is clearer when you intentionally rename (broker
+pattern). Never hand a child a bare index.
+
+## 10. CI: how your server is tested
+
+The `easy-os-servers` repo runs the full QEMU regression on GitHub Actions
+(manual trigger — Actions tab → `regress` → Run workflow). It:
+
+1. downloads a prebuilt kernel from the kernel repo's rolling Release
+   (`kernel-latest`), with `/dev/kvm` required (no TCG fallback);
+2. `cargo build`s the workspace (all cross-repo deps are git deps, fetched
+   automatically);
+3. runs every `tests/*_regress.sh` and fails on any non-PASS.
+
+To add your service to the suite: write a `tests/<name>_regress.sh` that boots it
+and prints `SEQ: <NAME>_ALL_PASS` on success (see the existing tests); it runs on
+the next CI trigger. `tests/run_regress.sh` is the canonical runner.
