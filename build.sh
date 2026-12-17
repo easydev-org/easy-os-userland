@@ -18,19 +18,38 @@ DEPS="$OUT/deps"
 mkdir -p "$OUT" "$DEPS"
 
 ORG="${EASY_ORG:-easydev-org}"
-# Pin to main; override with EASY_REF_* for reproducibility if needed.
+# Dependency refs default to origin/main. Override per dependency with
+#   EASY_REF_<name>  (name with "-" -> "_"), e.g.:
+#     EASY_REF_easy_os_easyrt=feat/base-linux-vcpu-kvm bash build.sh
+#   or pin a commit/tag: EASY_REF_easy_os_servers=30481ff
+# A ref is also accepted as the 2nd positional arg of fetch_dep.
 fetch_dep() {
   local name="$1" url="https://github.com/${ORG}/$1.git" dst="$DEPS/$1"
+  local varname="EASY_REF_${name//-/_}"
+  local ref="${2:-${!varname:-origin/main}}"
   if [ -d "$dst/.git" ]; then
     if [ "${EASY_NO_RESET:-0}" = "1" ]; then
       echo "[userland] keeping existing $name (EASY_NO_RESET=1)"
     else
       git -C "$dst" fetch -q origin 2>/dev/null || true
-      git -C "$dst" reset -q --hard "${2:-origin/main}" 2>/dev/null || true
+      # Non-default refs (branches/tags/commits) may not be in a shallow clone.
+      git -C "$dst" rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1 || git -C "$dst" fetch -q --unshallow 2>/dev/null || true
+      git -C "$dst" fetch -q origin "$ref" 2>/dev/null || true
+      if git -C "$dst" rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1; then
+        git -C "$dst" checkout -q "$ref" 2>/dev/null || git -C "$dst" reset -q --hard "$ref" 2>/dev/null || true
+      else
+        echo "[userland] WARN: ref $ref not found for $name; keeping current checkout" >&2
+      fi
     fi
   else
-    git clone -q --depth 1 "$url" "$dst" 2>/dev/null || { echo "[userland] ERROR cloning $url" >&2; exit 1; }
+    # Clone the default branch without --depth 1 so non-main refs can be checked out.
+    git clone -q "$url" "$dst" 2>/dev/null || { echo "[userland] ERROR cloning $url" >&2; exit 1; }
+    if [ "$ref" != "origin/main" ]; then
+      git -C "$dst" fetch -q origin "$ref" 2>/dev/null || true
+      git -C "$dst" checkout -q "$ref" 2>/dev/null || git -C "$dst" reset -q --hard "$ref" 2>/dev/null || true
+    fi
   fi
+  echo "[userland] $name @ $(git -C "$dst" rev-parse --short HEAD 2>/dev/null || echo ?)"
 }
 echo "[userland] fetching deps into $DEPS (no submodules, no vendored copies)"
 fetch_dep easy-os-easyrt
