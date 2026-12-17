@@ -143,6 +143,10 @@ pub mod iface {
     // address space + own supervisor subtree; not a kernel object.
     pub const ZONE_CFG_REGION: u16 = 24;    // zone manifest fragment region (RW)
     pub const ZONE_ADMIN: u16 = 25;         // authority to CREATE_ZONE/DESTROY_ZONE (SEND to init-ctl)
+    // Zone manager authority: a service inside a zone that declares this iface is
+    // granted the manager's admin endpoint (reconcile + subzone creation). Services
+    // without it get only the plain zone-ctl endpoint (status/spawn/kill).
+    pub const SUBZONE_ADMIN: u16 = 26;      // authority to RECONCILE / create subzones
 }
 
 const fn i(ty: u16) -> Iface { Iface { ty, arg: 0 } }
@@ -180,6 +184,7 @@ pub const IFACE_NAMES: &[(&str, u16)] = &[
     ("disk-region",        iface::DISK_REGION),
     ("zone-cfg-region",    iface::ZONE_CFG_REGION),
     ("zone-admin",         iface::ZONE_ADMIN),
+    ("subzone-admin",      iface::SUBZONE_ADMIN),
 ];
 
 /// The stable wire name for a numeric interface tag (or "?" if unknown).
