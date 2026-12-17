@@ -2,7 +2,7 @@
 
 This page summarises how the system is wired today and how it is validated. It is
 the "current state" companion to `writing-a-server.md` (day-1 guide) and the
-kernel's `docs/KERNEL-ABI.md` (frozen syscall ABI).
+kernel's `docs/KERNEL-ABI.md` (ABI v2: 25 core syscalls + `INVOKE` capability invocations).
 
 ## Repository split
 
