@@ -142,6 +142,7 @@ pub mod iface {
     // service subtree (reconcile + spawn/declare). Zone = cap isolation + own
     // address space + own supervisor subtree; not a kernel object.
     pub const ZONE_CFG_REGION: u16 = 24;    // zone manifest fragment region (RW)
+    pub const ZONE_ADMIN: u16 = 25;         // authority to CREATE_ZONE/DESTROY_ZONE (SEND to init-ctl)
 }
 
 const fn i(ty: u16) -> Iface { Iface { ty, arg: 0 } }
@@ -178,6 +179,7 @@ pub const IFACE_NAMES: &[(&str, u16)] = &[
     ("guest-ram-region",   iface::GUEST_RAM_REGION),
     ("disk-region",        iface::DISK_REGION),
     ("zone-cfg-region",    iface::ZONE_CFG_REGION),
+    ("zone-admin",         iface::ZONE_ADMIN),
 ];
 
 /// The stable wire name for a numeric interface tag (or "?" if unknown).
