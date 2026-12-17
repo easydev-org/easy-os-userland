@@ -48,11 +48,13 @@ pub const MAGIC: u64 = 0x4541_5359_4d46_5354;
 /// u64) in its header; this string is the label for THAT contract. Bump both
 /// together when the wire changes.
 pub const VERSION_STR: &str = "0.1";
-/// Supported manifest wire version. v2 adds the per-service `zone` name (zone =
-/// capability-isolation + independent address space + own init subtree; a policy
-/// boundary, NOT a kernel object — see easy-os-userland#3). v1 manifests (no zone
-/// field) are still accepted and treated as zone "" (root).
-pub const VERSION: u64 = 2;
+/// Supported manifest wire version. v2 adds the per-service `zone` name; v3 adds
+/// an optional top-level `zones` section: each zone record names the zone, the
+/// VFS path of its own manifest fragment (its manager's private config region) and
+/// the manager service that owns it. Zone = capability isolation + independent
+/// address space + own supervisor subtree (policy, NOT a kernel object — see
+/// easy-os-userland#3). v1/v2 manifests are still accepted (zone "" = root).
+pub const VERSION: u64 = 3;
 /// Max services a manifest may declare.
 pub const MAX_SERVICES: usize = 16;
 /// Max name length.
@@ -135,6 +137,11 @@ pub mod iface {
     // Hypervisor
     pub const GUEST_RAM_REGION: u16 = 22;   // guest RAM region (RW)
     pub const DISK_REGION: u16 = 23;        // disk region (RW)
+    // Zone manager (easy-os-userland#3): a per-zone manager receives its own
+    // manifest fragment as a SharedRegion cap (READ|WRITE) and manages the zone's
+    // service subtree (reconcile + spawn/declare). Zone = cap isolation + own
+    // address space + own supervisor subtree; not a kernel object.
+    pub const ZONE_CFG_REGION: u16 = 24;    // zone manifest fragment region (RW)
 }
 
 const fn i(ty: u16) -> Iface { Iface { ty, arg: 0 } }
@@ -170,6 +177,7 @@ pub const IFACE_NAMES: &[(&str, u16)] = &[
     ("blk-data-rw",        iface::BLK_DATA_RW),
     ("guest-ram-region",   iface::GUEST_RAM_REGION),
     ("disk-region",        iface::DISK_REGION),
+    ("zone-cfg-region",    iface::ZONE_CFG_REGION),
 ];
 
 /// The stable wire name for a numeric interface tag (or "?" if unknown).
@@ -469,7 +477,7 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         return Err(ParseError::BadMagic);
     }
     let ver = rd_u64(buf, 8).ok_or(ParseError::TooShort)?;
-    if ver != 1 && ver != VERSION {
+    if ver < 1 || ver > VERSION {
         return Err(ParseError::BadVersion);
     }
     let n = rd_u64(buf, 16).ok_or(ParseError::TooShort)? as usize;
@@ -560,6 +568,90 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         off += align8(elf_len);
 
         f(Service { name, zone, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, path: &[], ifaces, provides, wants });
+    }
+    Ok(n)
+}
+
+/// One zone record (v3 `zones` section): the zone name, the VFS path of its own
+/// manifest fragment (copied by init into a SharedRegion cap only the zone's
+/// manager holds), and the logical name of the manager service that owns it.
+#[derive(Clone, Copy, Debug)]
+pub struct Zone<'a> {
+    pub name: &'a [u8],
+    pub cfg_path: &'a [u8],
+    pub manager: &'a [u8],
+}
+
+/// Offset just past the services section (start of the v3 zones section).
+fn after_services(buf: &[u8], ver: u64) -> Result<usize, ParseError> {
+    if buf.len() < 24 { return Err(ParseError::TooShort); }
+    if rd_u64(buf, 0) != Some(MAGIC) { return Err(ParseError::BadMagic); }
+    let n = rd_u64(buf, 16).ok_or(ParseError::TooShort)? as usize;
+    if n > MAX_SERVICES { return Err(ParseError::TooManyServices); }
+    let mut off = 24usize;
+    for _ in 0..n {
+        let nl = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+        if nl > MAX_NAME || off + align8(nl) > buf.len() { return Err(ParseError::BadLength); }
+        off += align8(nl);
+        if ver >= 2 {
+            let zl = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+            if zl > MAX_ZONE || off + align8(zl) > buf.len() { return Err(ParseError::BadLength); }
+            off += align8(zl);
+        }
+        let pl = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+        if pl > MAX_NAME || off + align8(pl) > buf.len() { return Err(ParseError::BadLength); }
+        off += align8(pl);
+        off += 16; // need + flags
+        let nif = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+        if nif > MAX_IFACES { return Err(ParseError::BadLength); }
+        for _ in 0..nif {
+            let il = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+            if il > MAX_NAME || off + align8(il) > buf.len() { return Err(ParseError::BadLength); }
+            off += align8(il) + 8;
+            if off > buf.len() { return Err(ParseError::BadLength); }
+        }
+        for _ in 0..2 {
+            let k = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+            if k > MAX_IFACES { return Err(ParseError::BadLength); }
+            for _ in 0..k {
+                let l = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+                if l > MAX_NAME || off + align8(l) > buf.len() { return Err(ParseError::BadLength); }
+                off += align8(l);
+            }
+        }
+        let el = rd_u64(buf, off).ok_or(ParseError::TooShort)?; off += 8;
+        if el != PATH_MARKER {
+            let l = el as usize;
+            if off + align8(l) > buf.len() { return Err(ParseError::BadLength); }
+            off += align8(l);
+        }
+    }
+    Ok(off)
+}
+
+/// Parse the v3 `zones` section (empty for v1/v2 manifests). Each entry is
+/// `[name_len][name pad8][cfg_len][cfg pad8][mgr_len][mgr pad8]`.
+pub fn parse_zones<F: FnMut(Zone)>(buf: &[u8], mut f: F) -> Result<usize, ParseError> {
+    if buf.len() < 24 { return Err(ParseError::TooShort); }
+    if rd_u64(buf, 0) != Some(MAGIC) { return Err(ParseError::BadMagic); }
+    let ver = rd_u64(buf, 8).ok_or(ParseError::TooShort)?;
+    if ver < 1 || ver > VERSION { return Err(ParseError::BadVersion); }
+    let mut off = after_services(buf, ver)?;
+    if ver < 3 { return Ok(0); }
+    if off + 8 > buf.len() { return Ok(0); } // v3 without zones section
+    let n = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+    if n > MAX_SERVICES { return Err(ParseError::TooManyServices); }
+    for _ in 0..n {
+        let nl = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+        if nl > MAX_ZONE || off + align8(nl) > buf.len() { return Err(ParseError::BadLength); }
+        let name = &buf[off..off + nl]; off += align8(nl);
+        let cl = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+        if cl > MAX_NAME || off + align8(cl) > buf.len() { return Err(ParseError::BadLength); }
+        let cfg = &buf[off..off + cl]; off += align8(cl);
+        let ml = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize; off += 8;
+        if ml > MAX_NAME || off + align8(ml) > buf.len() { return Err(ParseError::BadLength); }
+        let mgr = &buf[off..off + ml]; off += align8(ml);
+        f(Zone { name, cfg_path: cfg, manager: mgr });
     }
     Ok(n)
 }
@@ -714,6 +806,25 @@ impl<'a> Builder<'a> {
     /// Append an inline-ELF service with no interfaces (convenience).
     pub fn add(&mut self, name: &[u8], need: CapNeed, persist: bool, elf: &[u8]) -> Option<()> {
         self.add_ifaces(name, need, persist, elf, &[])
+    }
+
+    /// Append the v3 zones section: `[count][name][cfg_path][manager]` per entry.
+    /// Call once after all services; `parse_zones` reads it.
+    pub fn add_zones(&mut self, zones: &[(&[u8], &[u8], &[u8])]) -> Option<()> {
+        if zones.len() > MAX_SERVICES { return None; }
+        self.write_u64(self.off, zones.len() as u64)?; self.off += 8;
+        for &(name, cfg, mgr) in zones {
+            if name.len() > MAX_ZONE || cfg.len() > MAX_NAME || mgr.len() > MAX_NAME { return None; }
+            for (bytes, max) in [(name, MAX_ZONE), (cfg, MAX_NAME), (mgr, MAX_NAME)] {
+                let _ = max;
+                let pad = align8(bytes.len());
+                self.ensure(8 + pad)?;
+                self.write_u64(self.off, bytes.len() as u64)?; self.off += 8;
+                self.buf[self.off..self.off + bytes.len()].copy_from_slice(bytes);
+                self.off += pad;
+            }
+        }
+        Some(())
     }
 
     /// Total bytes used.
