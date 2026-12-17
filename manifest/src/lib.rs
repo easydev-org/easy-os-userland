@@ -48,15 +48,17 @@ pub const MAGIC: u64 = 0x4541_5359_4d46_5354;
 /// u64) in its header; this string is the label for THAT contract. Bump both
 /// together when the wire changes.
 pub const VERSION_STR: &str = "0.1";
-/// Supported manifest wire version. (Interface v0.1.) Each service is named, lists
-/// its NAMED capability interfaces, and may declare `provides`/`wants` service
-/// session names so any two components interconnect BY NAME without init
-/// interpreting their protocol — the Genode `<provides>`/`<route>` model.
-pub const VERSION: u64 = 1;
+/// Supported manifest wire version. v2 adds the per-service `zone` name (zone =
+/// capability-isolation + independent address space + own init subtree; a policy
+/// boundary, NOT a kernel object — see easy-os-userland#3). v1 manifests (no zone
+/// field) are still accepted and treated as zone "" (root).
+pub const VERSION: u64 = 2;
 /// Max services a manifest may declare.
 pub const MAX_SERVICES: usize = 16;
 /// Max name length.
 pub const MAX_NAME: usize = 31;
+/// Max zone name length.
+pub const MAX_ZONE: usize = 31;
 /// Max interfaces one service may declare.
 pub const MAX_IFACES: usize = 32;
 
@@ -364,6 +366,10 @@ impl<'a> IntoIterator for Ifaces<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Service<'a> {
     pub name: &'a [u8],
+    /// Zone this service belongs to (v2 wire field; empty = root zone). init keeps
+    /// the (zone, name) identity for reconcile and routes named sessions only
+    /// within a zone unless a `zone::name` cross-zone edge is declared.
+    pub zone: &'a [u8],
     pub need: CapNeed,
     /// Long-running service: init keeps it alive and never joins it (desktop).
     pub persist: bool,
@@ -462,7 +468,8 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
     if rd_u64(buf, 0) != Some(MAGIC) {
         return Err(ParseError::BadMagic);
     }
-    if rd_u64(buf, 8) != Some(VERSION) {
+    let ver = rd_u64(buf, 8).ok_or(ParseError::TooShort)?;
+    if ver != 1 && ver != VERSION {
         return Err(ParseError::BadVersion);
     }
     let n = rd_u64(buf, 16).ok_or(ParseError::TooShort)? as usize;
@@ -478,6 +485,18 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         }
         let name = &buf[off..off + name_len];
         off += align8(name_len);
+
+        // v2: [zone_len][zone pad8] right after name.
+        let zone: &[u8] = if ver >= 2 {
+            let zl = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
+            off += 8;
+            if zl > MAX_ZONE || off + align8(zl) > buf.len() {
+                return Err(ParseError::BadLength);
+            }
+            let z = &buf[off..off + zl];
+            off += align8(zl);
+            z
+        } else { &[] };
 
         let path_len = rd_u64(buf, off).ok_or(ParseError::TooShort)? as usize;
         off += 8;
@@ -530,7 +549,7 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let elf_raw = rd_u64(buf, off).ok_or(ParseError::TooShort)?;
         off += 8;
         if elf_raw == PATH_MARKER {
-            f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true, path, ifaces, provides, wants });
+            f(Service { name, zone, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf: &[], is_path: true, path, ifaces, provides, wants });
             continue;
         }
         let elf_len = elf_raw as usize;
@@ -540,7 +559,7 @@ pub fn parse<F: FnMut(Service)>(buf: &[u8], mut f: F) -> Result<usize, ParseErro
         let elf = &buf[off..off + elf_len];
         off += align8(elf_len);
 
-        f(Service { name, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, path: &[], ifaces, provides, wants });
+        f(Service { name, zone, need: CapNeed(need), persist: flags & FLAG_PERSIST != 0, elf, is_path: false, path: &[], ifaces, provides, wants });
     }
     Ok(n)
 }
@@ -654,15 +673,27 @@ impl<'a> Builder<'a> {
 
     /// Inline-ELF service with interfaces AND named provides/wants.
     pub fn add_ifaces_full(&mut self, name: &[u8], need: CapNeed, persist: bool, elf: &[u8], ifaces: &[Iface], provides: &[&[u8]], wants: &[&[u8]]) -> Option<()> {
-        if name.len() > MAX_NAME { return None; }
+        self.add_zone_ifaces_full(&[], name, need, persist, elf, ifaces, provides, wants)
+    }
+
+    /// Inline-ELF service in an explicit `zone` (v2 wire).
+    pub fn add_zone_ifaces_full(&mut self, zone: &[u8], name: &[u8], need: CapNeed, persist: bool, elf: &[u8], ifaces: &[Iface], provides: &[&[u8]], wants: &[&[u8]]) -> Option<()> {
+        if name.len() > MAX_NAME || zone.len() > MAX_ZONE { return None; }
         let npad = align8(name.len());
+        let zpad = align8(zone.len());
         let epad = align8(elf.len());
-        self.ensure(8 + npad + 8 + 8 + 8 + Self::ifaces_wire_len(ifaces)
+        self.ensure(8 + npad + 8 + zpad + 8 + 8 + 8 + Self::ifaces_wire_len(ifaces)
                     + Self::names_wire_len(provides) + Self::names_wire_len(wants) + 8 + epad)?;
         self.write_u64(self.off, name.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + name.len()].copy_from_slice(name);
         self.off += npad;
+        self.write_u64(self.off, zone.len() as u64)?;
+        self.off += 8;
+        if !zone.is_empty() {
+            self.buf[self.off..self.off + zone.len()].copy_from_slice(zone);
+        }
+        self.off += zpad;
         self.write_u64(self.off, 0u64)?; // path_len = 0 (inline)
         self.off += 8;
         self.write_u64(self.off, need.0 as u64)?;
@@ -701,15 +732,27 @@ impl<'a> Builder<'a> {
 
     /// Path service with interfaces AND named provides/wants.
     pub fn add_named_ifaces_full(&mut self, name: &[u8], path: &[u8], need: CapNeed, persist: bool, ifaces: &[Iface], provides: &[&[u8]], wants: &[&[u8]]) -> Option<()> {
-        if name.len() > MAX_NAME || path.len() > MAX_NAME { return None; }
+        self.add_zone_named_ifaces_full(&[], name, path, need, persist, ifaces, provides, wants)
+    }
+
+    /// Path service in an explicit `zone` (v2 wire).
+    pub fn add_zone_named_ifaces_full(&mut self, zone: &[u8], name: &[u8], path: &[u8], need: CapNeed, persist: bool, ifaces: &[Iface], provides: &[&[u8]], wants: &[&[u8]]) -> Option<()> {
+        if name.len() > MAX_NAME || path.len() > MAX_NAME || zone.len() > MAX_ZONE { return None; }
         let npad = align8(name.len());
+        let zpad = align8(zone.len());
         let ppad = align8(path.len());
-        self.ensure(8 + npad + 8 + ppad + 8 + 8 + Self::ifaces_wire_len(ifaces)
+        self.ensure(8 + npad + 8 + zpad + 8 + ppad + 8 + 8 + Self::ifaces_wire_len(ifaces)
                     + Self::names_wire_len(provides) + Self::names_wire_len(wants) + 8)?;
         self.write_u64(self.off, name.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + name.len()].copy_from_slice(name);
         self.off += npad;
+        self.write_u64(self.off, zone.len() as u64)?;
+        self.off += 8;
+        if !zone.is_empty() {
+            self.buf[self.off..self.off + zone.len()].copy_from_slice(zone);
+        }
+        self.off += zpad;
         self.write_u64(self.off, path.len() as u64)?;
         self.off += 8;
         self.buf[self.off..self.off + path.len()].copy_from_slice(path);
@@ -875,6 +918,8 @@ mod tests {
         // + need(8)+flags(8)+n_ifaces(8)+name_len(8). Walk like parse does.
         let name_len = u64::from_le_bytes(buf[24..32].try_into().unwrap()) as usize;
         let mut off = 32 + align8(name_len);
+        let zlen = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as usize;
+        off += 8 + align8(zlen); // v2 zone field
         let plen = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as usize;
         off += 8 + align8(plen) + 8 + 8; // path, need, flags
         off += 8; // n_ifaces
