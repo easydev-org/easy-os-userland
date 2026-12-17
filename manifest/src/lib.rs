@@ -147,6 +147,16 @@ pub mod iface {
     // granted the manager's admin endpoint (reconcile + subzone creation). Services
     // without it get only the plain zone-ctl endpoint (status/spawn/kill).
     pub const SUBZONE_ADMIN: u16 = 26;      // authority to RECONCILE / create subzones
+    // Per-zone network sessions (netstack multi-session ACL model): the zone
+    // manager holds NET_OPEN_SEND / NET_POLICY_SEND caps from init, forwards a
+    // BADGED copy of the session OPEN cap to a service declaring NET_SESSION
+    // (arg = allowed remote port, 0 = deny all), and registers that zone's ACL
+    // with netstack via NET_POLICY_SEND. Services never get the raw net-device.
+    pub const NET_SESSION_OPEN_RECV: u16 = 27; // netstack: RECV on TCP session OPEN endpoint
+    pub const NET_SESSION_OPEN_SEND: u16 = 28; // zone manager: SEND on TCP session OPEN endpoint
+    pub const NET_SESSION: u16 = 29;           // zone service: badged per-zone TCP session cap; arg = allowed port
+    pub const NET_POLICY_RECV: u16 = 30;       // netstack: RECV on ACL policy endpoint
+    pub const NET_POLICY_SEND: u16 = 31;       // zone manager: SEND on ACL policy endpoint
 }
 
 const fn i(ty: u16) -> Iface { Iface { ty, arg: 0 } }
@@ -185,6 +195,11 @@ pub const IFACE_NAMES: &[(&str, u16)] = &[
     ("zone-cfg-region",    iface::ZONE_CFG_REGION),
     ("zone-admin",         iface::ZONE_ADMIN),
     ("subzone-admin",      iface::SUBZONE_ADMIN),
+    ("net-open-recv",      iface::NET_SESSION_OPEN_RECV),
+    ("net-open-send",      iface::NET_SESSION_OPEN_SEND),
+    ("net-session",        iface::NET_SESSION),
+    ("net-policy-recv",    iface::NET_POLICY_RECV),
+    ("net-policy-send",    iface::NET_POLICY_SEND),
 ];
 
 /// The stable wire name for a numeric interface tag (or "?" if unknown).
@@ -239,6 +254,7 @@ pub mod preset {
     ];
     pub const NET: &[Iface] = &[
         i(I::NET_DEVICE), ic(I::SCRATCH_PAGE_RW, 4), i(I::TCP_REQ_RECV), i(I::TCP_REP_SEND),
+        i(I::NET_SESSION_OPEN_RECV), i(I::NET_POLICY_RECV),
     ];
 }
 
