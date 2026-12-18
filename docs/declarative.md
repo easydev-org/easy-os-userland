@@ -138,6 +138,31 @@ Quotas enforced by the manager: dynamic-service count, memory pages (untyped
 pool carved by the manager), CPU time (SchedContext budget/period bound to each
 spawned task), concurrent outbound TCP sessions (ACL pushed to netstack).
 
+### Two-layer zone networking (loopback + one published port)
+
+A zone's services never learn an external port. Inside a zone every service
+uses a private loopback address `127.<p>.<q>.<r>` derived from the zone badge
+(`name_hash("/z/<zone>")`); several internal services may listen on the same
+internal port (e.g. every zone's HTTP server listens on internal port 80 in
+`zone_http8_regress`). Two interfaces drive it:
+
+- `net-local:<port>` on a service: the manager registers `(label, port)` as a
+  **loopback-only** allowance and forwards a badged `net-open-send` cap; the
+  service reads `ZONE_LOCAL_PORT=<port>` from its startup env and calls
+  `TcpSession::listen_local(port)` / `connect_local(port)`.
+- `net-publish:<ext>:<local>` in the zone fragment: the single external port
+  this zone publishes (fragment-level policy, applied by the manager to
+  netstack; `arg = (ext << 16) | local`). netstack keeps the external listener
+  at `<ext>` on the virtio-net interface and bridges it to `127.x.y.z:<local>`
+  over an in-process loopback smoltcp interface. A `net-local` port without a
+  matching `net-publish` is unreachable from outside.
+
+The legacy `net-session:<port>` interface (service listens directly on the
+external interface at `<port>`) remains supported for older fragments/tests.
+`locver` verifies the model from inside a zone: env has only `ZONE_LOCAL_PORT`,
+undeclared loopback ports are denied, internal loopback HTTP works, and the
+internal-only port (9000) is unreachable externally.
+
 ### Subzones and dynamic zones
 
 - A manager with admin authority may create a subzone (`OP_SUBZONE`): a child
