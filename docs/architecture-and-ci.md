@@ -106,15 +106,18 @@ GitHub Actions (manual trigger — Actions tab → *regress* → Run workflow):
    require `/dev/kvm` (no TCG fallback), run the full suite, upload serial logs on
    failure.
 
-The suite (`--suite smoke` = 11 core tests; `full` = 23) covers: fs read, minix
+The suite (`--suite smoke` = 12 core tests; `full` = 27) covers: fs read, minix
 read/write, IDL RPC, concurrent fs (read + write), net (TCP to a host echo),
 simplefetch (real example.org), per-client sessions, named-service discovery,
 liveness (peer-death/timeout), crashed-client reaping, service auto-restart,
-named-session routing, the desktop chain (GPU/input/compositor/client), and the
+named-session routing, the desktop chain (GPU/input/compositor/client), the
 zone suite (`zone_regress`, `zone_sub_regress`, `zone_dyn_regress`: isolation,
 per-zone manager, dynamic spawn, quotas, fragment update, fs/net isolation,
-dynamic zones). The two concurrent-fs tests are load-sensitive
-stress tests and get a single retry on a loaded runner.
+dynamic zones), the 8-zone HTTP boot test (`zone_http8_regress`: 8 zones + 1
+subzone each serving their own HTML on port 8080..8087/8090), and the
+declarative switch CLI (`switch_regress`, `switch_edit_regress`: diff/switch/
+rollback, `--set` edits, init-validated staged manifests). The two concurrent-fs
+tests are load-sensitive stress tests and get a single retry on a loaded runner.
 
 ### base-linux: running easyos natively on Linux (direction 2)
 
