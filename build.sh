@@ -95,7 +95,6 @@ fi
 # Optional EASY_SERVERS="a b c" builds only those (cargo -p); EASY_SKIP="x y" skips.
 # ---------------------------------------------------------------------------
 echo "[userland] building servers via cargo (workspace at $SRV)"
-export CARGO_NET_OFFLINE=true
 PKGS=()
 if [ -n "${EASY_SERVERS:-}" ]; then
   for n in $EASY_SERVERS; do PKGS+=( -p "$n" ); done
@@ -105,16 +104,32 @@ fi
 SERVE_BUILD_ARGS=( )
 for n in ${EASY_SKIP:-}; do SERVE_BUILD_ARGS+=( --exclude "$n" ); done
 
-# Fill the cargo registry/git cache once (git deps need a one-time fetch). Best
-# effort: if offline already has the cache, this fails harmlessly and the
-# subsequent --offline build uses the cache.
-( cd "$SRV" && cargo fetch 2>/dev/null ) || echo "[userland] cargo fetch skipped (using cache/offline)"
-( cd "$SRV" && CARGO_NET_OFFLINE=true cargo build --release --offline "${PKGS[@]}" "${SERVE_BUILD_ARGS[@]}" ) \
+# Fill the cargo registry/git cache once (git deps need a one-time fetch).
+# This MUST run online (no CARGO_NET_OFFLINE): on a fresh CI runner the cache
+# is empty, and an offline fetch would skip it, making the --offline build fail
+# to resolve easyrt/manifest/smoltcp. On a cache-less machine without network
+# the fetch fails and the --offline build below reports the real error.
+( cd "$SRV" && env -u CARGO_NET_OFFLINE cargo fetch ) \
+    || echo "[userland] cargo fetch failed (offline cache only)"
+( cd "$SRV" && cargo build --release --offline "${PKGS[@]}" "${SERVE_BUILD_ARGS[@]}" ) \
     2>&1 | grep -E "^(error|warning: unused|    Finished|   Compiling [a-z])" | tail -20 || true
 
 # Copy each produced bin to $OUT/<name>.elf for the strip/embed step below.
+# The crate dir name and the [[bin]] name can differ (e.g. zonemgr_rs dir builds
+# the binary `zonemgr`), so resolve the bin name from the crate's Cargo.toml.
 BUILT=0; FAILED=""
 RELBIN="$SRV/target/x86_64-unknown-none/release"
+bin_name_of() { # crate_dir -> first [[bin]].name (falls back to dir basename)
+  python3 - "$1" <<'PY' 2>/dev/null || basename "$1"
+import sys, re
+try:
+    t = open(sys.argv[1] + "/Cargo.toml").read()
+except Exception:
+    print(sys.argv[1].rstrip("/").split("/")[-1]); sys.exit(0)
+m = re.search(r"\[\[bin\]\][^\[]*?name\s*=\s*\"([^\"]+)\"", t, re.S)
+print(m.group(1) if m else sys.argv[1].rstrip("/").split("/")[-1])
+PY
+}
 for d in "$SRV"/*/; do
   [ -f "$d/src/main.rs" ] || continue
   name="$(basename "$d")"
@@ -122,8 +137,10 @@ for d in "$SRV"/*/; do
   if [ -z "${EASY_SERVERS:-}" ] && [[ " $SELFTEST_CRATES " == *" $name "* ]]; then continue; fi
   if [ -n "${EASY_SERVERS:-}" ] && [[ " $EASY_SERVERS " != *" $name "* ]]; then continue; fi
   [[ " ${EASY_SKIP:-} " == *" $name "* ]] && continue
-  if [ -x "$RELBIN/$name" ]; then
-    cp "$RELBIN/$name" "$OUT/$name.elf"; BUILT=$((BUILT+1))
+  bin="$(bin_name_of "$d")"
+  [ -x "$RELBIN/$bin" ] || bin="$name"
+  if [ -x "$RELBIN/$bin" ]; then
+    cp "$RELBIN/$bin" "$OUT/$name.elf"; BUILT=$((BUILT+1))
   else
     echo "[userland] WARN: $name not produced by cargo (build error?)" >&2; FAILED="$FAILED $name"
   fi

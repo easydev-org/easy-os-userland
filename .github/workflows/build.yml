@@ -1,5 +1,19 @@
 name: build
 
+# easy-os-userland CI.
+#
+# Push/PR trigger (this repo is the glue/orchestrator: its changes are small and
+# should always be validated). Manual dispatch is also supported.
+#
+# Jobs:
+#   build-and-test : build all user-space servers from the pinned dep repos,
+#                    then host unit tests: IDL codegen selftest, manifest crate
+#                    tests, wayland codec/compositor tests, linux compositor PPM.
+#   publish        : OCI artifact publication of the built ELFs (main / tags only,
+#                    only after build-and-test succeeds in the same run).
+#
+# The heavy microkernel/QEMU regression lives in easy-os-servers/regress.
+
 on:
   push:
     branches: [ main ]
@@ -8,7 +22,50 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust + bare-metal target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-unknown-none
+          rustc --version
+
+      - name: Build user-space servers (no_std, x86_64-unknown-none)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./build.sh
+          echo "built ELFs:"; ls -la build/*.elf
+          test "$(ls build/*.elf | wc -l)" -ge 20
+
+      - name: IDL codegen selftest
+        run: python3 idl/idlgen.py --selftest
+
+      - name: Manifest crate unit tests (host)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd manifest && cargo test --offline --verbose
+
+      - name: Wayland protocol stack unit tests (host)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd wayland && cargo test --offline --verbose
+
+      - name: Verify the compositor core runs on Linux (PPM render)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd wayland && cargo run --offline --example linux_compositor -- /tmp/out.ppm
+          test -s /tmp/out.ppm && echo "PPM written: $(stat -c%s /tmp/out.ppm) bytes"
+
+  publish:
+    needs: build-and-test
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
@@ -17,19 +74,80 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add x86_64-unknown-none
 
-      - name: Build user-space servers (no_std, x86_64-unknown-none)
+      - name: Build servers (no_std x86_64-unknown-none)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           ./build.sh
-          echo "built ELFs:"; ls -la build/*.elf
+          ls -la build/*.elf
 
-      - name: Wayland protocol stack unit tests (host)
+      - name: Determine tag
+        id: tag
         run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          cd wayland && cargo test --verbose
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=main-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Verify the compositor core runs on Linux (PPM render)
+      - name: Install oras (OCI artifact CLI)
         run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          cd wayland && cargo run --example linux_compositor -- /tmp/out.ppm
-          test -s /tmp/out.ppm && echo "PPM written: $(stat -c%s /tmp/out.ppm) bytes"
+          curl -sSL https://github.com/oras-project/oras/releases/download/v1.2.0/oras_1.2.0_linux_amd64.tar.gz \
+            | tar -xz oras
+          sudo mv oras /usr/local/bin/oras
+          oras version
+
+      - name: Log in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
+
+      - name: Publish each server ELF as an OCI artifact
+        env:
+          REGISTRY: ghcr.io
+          ORG: ${{ github.repository_owner }}
+          IMAGE_PREFIX: easyos-servers
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.tag }}"
+          for elf in build/*.elf; do
+            name="$(basename "$elf" .elf)"
+            ref="$REGISTRY/$ORG/$IMAGE_PREFIX/$name:$TAG"
+            oras push "$ref" \
+              --artifact-type application/vnd.easyos.server.v1 \
+              "$elf:application/vnd.easyos.server.elf"
+            echo "pushed $ref"
+          done
+
+      - name: Generate the registry index (name -> oci ref + sha256 + provides/wants)
+        env:
+          REGISTRY: ghcr.io
+          ORG: ${{ github.repository_owner }}
+          IMAGE_PREFIX: easyos-servers
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.tag }}"
+          python3 tools/gen_registry.py build "$TAG" --org "$ORG" --out registry.json
+          cat registry.json
+
+      - name: Publish the registry index as an OCI artifact
+        env:
+          REGISTRY: ghcr.io
+          ORG: ${{ github.repository_owner }}
+          IMAGE_PREFIX: easyos-servers
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.tag }}"
+          ref="$REGISTRY/$ORG/$IMAGE_PREFIX/registry:$TAG"
+          python3 tools/verify_registry.py registry.json
+          oras push "$ref" \
+            --artifact-type application/vnd.easyos.registry.v1 \
+            "registry.json:application/vnd.easyos.registry+json"
+          echo "pushed registry index: $ref"
+          echo "$ref" > registry-ref.txt
+
+      - name: Upload registry.json (workflow artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: registry
+          path: |
+            registry.json
+            registry-ref.txt
