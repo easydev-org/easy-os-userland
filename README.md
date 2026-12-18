@@ -55,9 +55,11 @@ unresolvable. See `docs/writing-a-server.md` §9 and the kernel `docs/KERNEL-ABI
 
 ## Interfaces & routing
 
-- **Manifest** (`manifest` crate) declares services with NAMED capability
-  interfaces (`iface` / `preset`) and, for inter-service sessions, `provides` /
-  `wants` **session names**. `init` wires them BY NAME — it never interprets a
+- **Manifest** (`manifest` crate, wire format v3) declares services with NAMED
+  capability interfaces (`iface` / `preset`), a `zone` name, and, for
+  inter-service sessions, `provides` / `wants` **session names**. See
+  `docs/declarative.md` for the manifest v3 format, init's reconcile loop /
+  generations, and the zone contract. `init` wires them BY NAME — it never interprets a
   service's protocol (the Genode `<provides>`/`<route>` model). Any two
   components, built independently, interconnect by the shared name.
 - **IDL** (`idl/`) generates typed RPC (structs, enums, codecs, dispatch) from a

@@ -23,7 +23,8 @@ fetches them; nothing is vendored and nothing is hand-cloned.
 bootloader/qemu ──PVH module (-initrd)──▶ kernel.elf (ring 0)
    kernel boots, sets up memory/IDT/paging, loads `init` from the PVH module
    init (ring 3) reads /etc/manifest, spawns services from the rootfs,
-     wires their capabilities BY NAME, and supervises them (auto-restart on fault).
+     wires their capabilities BY NAME, reconciles to the declared state, and
+     supervises them (auto-restart on fault; generations + switch/rollback).
 ```
 
 The product kernel embeds **no** user programs and **no** guest images — userland
@@ -31,10 +32,13 @@ arrives as a separate module. (The old in-kernel self-test cascade was removed.)
 
 ## Interfaces: named, order-independent
 
-- **Manifest** (`manifest` crate, interface v0.1) declares each service with
-  NAMED capability interfaces (`iface`, `preset`) and, for inter-service sessions,
-  `provides`/`wants` session NAMES. `init` connects them by name — it never
-  interprets a service's protocol (Genode `<provides>`/`<route>`).
+- **Manifest** (`manifest` crate, wire format v3) declares each service with
+  NAMED capability interfaces (`iface`, `preset`), a `zone` name, and, for
+  inter-service sessions, `provides`/`wants` session NAMES; v3 adds a top-level
+  `zones` section. `init` connects them by name — it never interprets a service's
+  protocol (Genode `<provides>`/`<route>`). See `docs/declarative.md` for the
+  full manifest/init/zone contract and `build/deps/easy-os-servers/docs/zone.md`
+  for the zone isolation details.
 - **Capabilities carry a name tag.** A service resolves an endpoint with
   `e::endpoint_named(b"fs-open")` (kernel `SYS_CAP_FIND_NAME`), never by table
   index. `SYS_CAP_COPY` **inherits** the source cap's name, so re-granting a named
@@ -56,9 +60,10 @@ arrives as a separate module. (The old in-kernel self-test cascade was removed.)
 `easy-os-servers` is one cargo workspace. **Every crate except `easyemu_vmm_rs`
 builds from a clean checkout** (the product build produces 30 programs):
 
-- **Product servers/drivers**: `bootinit_rs`, `init_rs` (declarative spawn +
-  supervision), `virtio_blk_rs`, `sqfs_rs` (read-only squashfs), `minixfs_rs`
-  (read/write minix), `netstack_rs` (TCP client + ICMP), `switchctl_rs`.
+- **Product servers/drivers**: `bootinit_rs`, `init_rs` (declarative reconcile,
+  supervision, generations/rollback), `zonemgr_rs` (per-zone manager),
+  `virtio_blk_rs`, `sqfs_rs` (read-only squashfs), `minixfs_rs` (read/write
+  minix), `netstack_rs` (TCP client + ICMP), `switchctl_rs`.
 - **Desktop chain (wired into boot via init + `/etc/manifest`)**: `virtio_gpu_rs`
   (virtio-gpu scanout driver), `virtio_input_rs` (virtio-input driver),
   `wayland_compositor_rs` (native Wayland compositor), `wayland_client_rs`
@@ -101,11 +106,14 @@ GitHub Actions (manual trigger — Actions tab → *regress* → Run workflow):
    require `/dev/kvm` (no TCG fallback), run the full suite, upload serial logs on
    failure.
 
-The suite (15 tests) covers: fs read, minix read/write, IDL RPC, concurrent fs
-(2 tests), net (TCP to a host echo), simplefetch (real example.org), per-client
-sessions, named-service discovery, liveness (peer-death/timeout), crashed-client
-reaping, service auto-restart, named-session routing, and the desktop chain
-(GPU/input/compositor/client). The two concurrent-fs tests are load-sensitive
+The suite (`--suite smoke` = 11 core tests; `full` = 23) covers: fs read, minix
+read/write, IDL RPC, concurrent fs (read + write), net (TCP to a host echo),
+simplefetch (real example.org), per-client sessions, named-service discovery,
+liveness (peer-death/timeout), crashed-client reaping, service auto-restart,
+named-session routing, the desktop chain (GPU/input/compositor/client), and the
+zone suite (`zone_regress`, `zone_sub_regress`, `zone_dyn_regress`: isolation,
+per-zone manager, dynamic spawn, quotas, fragment update, fs/net isolation,
+dynamic zones). The two concurrent-fs tests are load-sensitive
 stress tests and get a single retry on a loaded runner.
 
 ### base-linux: running easyos natively on Linux (direction 2)
