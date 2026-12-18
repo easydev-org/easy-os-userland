@@ -20,6 +20,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  REGISTRY: ghcr.io
+  ORG: ${{ github.repository_owner }}
+  IMAGE_PREFIX: easyos-servers
+
 jobs:
   build-and-test:
     runs-on: ubuntu-26.04
@@ -101,10 +106,6 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" | oras login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
 
       - name: Publish each server ELF as an OCI artifact
-        env:
-          REGISTRY: ghcr.io
-          ORG: ${{ github.repository_owner }}
-          IMAGE_PREFIX: easyos-servers
         run: |
           set -euo pipefail
           TAG="${{ steps.tag.outputs.tag }}"
@@ -118,10 +119,6 @@ jobs:
           done
 
       - name: Generate the registry index (name -> oci ref + sha256 + provides/wants)
-        env:
-          REGISTRY: ghcr.io
-          ORG: ${{ github.repository_owner }}
-          IMAGE_PREFIX: easyos-servers
         run: |
           set -euo pipefail
           TAG="${{ steps.tag.outputs.tag }}"
@@ -129,10 +126,6 @@ jobs:
           cat registry.json
 
       - name: Publish the registry index as an OCI artifact
-        env:
-          REGISTRY: ghcr.io
-          ORG: ${{ github.repository_owner }}
-          IMAGE_PREFIX: easyos-servers
         run: |
           set -euo pipefail
           TAG="${{ steps.tag.outputs.tag }}"
