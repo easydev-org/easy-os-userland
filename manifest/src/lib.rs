@@ -157,6 +157,16 @@ pub mod iface {
     pub const NET_SESSION: u16 = 29;           // zone service: badged per-zone TCP session cap; arg = allowed port
     pub const NET_POLICY_RECV: u16 = 30;       // netstack: RECV on ACL policy endpoint
     pub const NET_POLICY_SEND: u16 = 31;       // zone manager: SEND on ACL policy endpoint
+    // Two-layer zone network model (loopback + one published external port):
+    // a zone service declares NET_LOCAL (arg = internal port); the manager
+    // grants it a badged net-open cap and registers (zone_label, port) as a
+    // LOOPBACK-only allowance, so the service listens/connects on 127.0.0.1:<port>
+    // and never learns an external port. The zone fragment separately declares
+    // NET_PUBLISH (arg = (ext_port << 16) | local_port): the manager registers
+    // the single external->internal mapping with netstack; netstack accepts on
+    // the external interface at ext_port and bridges to 127.0.0.1:local_port.
+    pub const NET_LOCAL: u16 = 32;             // zone service: badged LOOPBACK session; arg = internal port
+    pub const NET_PUBLISH: u16 = 33;           // zone fragment: publish ext_port -> local_port (manager-only policy)
 }
 
 const fn i(ty: u16) -> Iface { Iface { ty, arg: 0 } }
@@ -200,6 +210,8 @@ pub const IFACE_NAMES: &[(&str, u16)] = &[
     ("net-session",        iface::NET_SESSION),
     ("net-policy-recv",    iface::NET_POLICY_RECV),
     ("net-policy-send",    iface::NET_POLICY_SEND),
+    ("net-local",          iface::NET_LOCAL),
+    ("net-publish",        iface::NET_PUBLISH),
 ];
 
 /// The stable wire name for a numeric interface tag (or "?" if unknown).
